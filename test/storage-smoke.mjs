@@ -1,6 +1,9 @@
 /**
  * 存储层手动冒烟测试：加密往返、权限、口令错误。
  *
+ * 权限检查只在 POSIX 系统上生效：Windows 的 NTFS 不支持 POSIX 权限位，
+ * chmod 会被忽略，读回来是 666 而不是 600。这不是 bug，是平台差异。
+ *
  * 这个不进 node --test 套件，因为要写真实文件、还要改环境变量；
  * 用 `node test/storage-smoke.mjs` 单独跑。
  */
@@ -28,8 +31,12 @@ const restored = storage.loadCredential('passphrase-1');
 check('凭据加密往返一致', JSON.stringify(restored) === JSON.stringify(credential), JSON.stringify(restored));
 
 // 2) 文件权限
-const credMode = statSync(storage.credentialPath()).mode & 0o777;
-check('凭据文件权限 0600', credMode === 0o600, credMode.toString(8));
+if (process.platform === 'win32') {
+  console.log('SKIP  凭据文件权限 0600（Windows 无 POSIX 权限位）');
+} else {
+  const credMode = statSync(storage.credentialPath()).mode & 0o777;
+  check('凭据文件权限 0600', credMode === 0o600, credMode.toString(8));
+}
 
 // 3) 错误口令必须失败（GCM tag 校验）
 let wrongThrew = false;
@@ -50,8 +57,12 @@ storage.saveSession(session);
 const loaded = storage.loadSession();
 check('会话往返一致', JSON.stringify(loaded) === JSON.stringify(session));
 
-const sessionMode = statSync(storage.sessionPath()).mode & 0o777;
-check('会话文件权限 0600', sessionMode === 0o600, sessionMode.toString(8));
+if (process.platform === 'win32') {
+  console.log('SKIP  会话文件权限 0600（Windows 无 POSIX 权限位）');
+} else {
+  const sessionMode = statSync(storage.sessionPath()).mode & 0o777;
+  check('会话文件权限 0600', sessionMode === 0o600, sessionMode.toString(8));
+}
 
 // 6) 删除
 storage.deleteSession();

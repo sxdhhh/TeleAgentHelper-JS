@@ -22,8 +22,58 @@
 
 ## 环境
 
-- Node.js **≥ 20**（用到原生 `fetch`、`node:test`、`parseArgs`）
+- Node.js **≥ 20**
 - 运行时依赖：**零**（`dependencies` 为空对象）
+
+**用官方发布包的话不需要自己装 Node** —— 每个包都自带一份官方运行时，
+解压即可启动。见下面「发布包」一节。
+
+---
+
+## 发布包（自带运行时）
+
+CI 会为每个平台打一份包，里面含 `runtime/node`（官方二进制，只保留本体不含 npm）：
+
+| 平台 | 文件 |
+|---|---|
+| Windows x64 | `teleagent-helper-*-win32-x64.zip` |
+| Windows ARM64 | `teleagent-helper-*-win32-arm64.zip` |
+| Linux x64 | `teleagent-helper-*-linux-x64.tar.gz` |
+| Linux ARM64 | `teleagent-helper-*-linux-arm64.tar.gz` |
+| macOS Intel | `teleagent-helper-*-darwin-x64.tar.gz` |
+| macOS Apple Silicon | `teleagent-helper-*-darwin-arm64.tar.gz` |
+
+```bash
+tar xzf teleagent-helper-*-linux-x64.tar.gz
+cd teleagent-helper-*-linux-x64
+./start.sh
+```
+
+启动脚本会打印实际用的是哪个 Node：
+
+```
+Node 版本: v22.23.5（内置运行时）
+```
+
+### 运行时的选择顺序
+
+1. `./runtime/node`（包内自带）
+2. 系统 `PATH` 里的 `node`
+
+两个都找不到时给出明确提示，而不是抛一句 `command not found`。
+
+如果本机已装了 Node.js 20+，可以删掉 `runtime/` 目录改用自己那份；
+**但本机没有 Node 时不要删**，删了就没法启动了。
+
+### 自己打包
+
+```bash
+npm run bundle -- --platform linux --arch arm64 --node v22.23.5
+npm run bundle:local            # 不下载，拿当前 node 顶替（只看结构用）
+```
+
+包含 SHA256 校验（比对官方 `SHASUMS256.txt`）与打包后自检
+（用包内的 node 真加载一次项目入口）。
 
 ---
 

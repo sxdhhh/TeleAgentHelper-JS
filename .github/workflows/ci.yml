@@ -3,11 +3,17 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
+env:
+  # 内置运行时的版本。选 LTS，别用 Current。
+  NODE_RUNTIME: v22.23.5
+
 jobs:
-  # 跨平台跑测试：路径、权限、shell 差异都靠这一步兜住
+  # ── 1) 跨平台测试 ────────────────────────────────────────────
+  # 语法、零依赖、单元测试、存储冒烟都在真机跑，避免只在本地能过。
   test:
     name: test (${{ matrix.os }} / node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
@@ -23,7 +29,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: 语法检查（全量）
+      - name: 语法检查
         shell: bash
         run: |
           fail=0
@@ -32,7 +38,7 @@ jobs:
               echo "::error file=$f::语法错误"
               fail=1
             fi
-          done < <(find src test tools -type f \( -name '*.js' -o -name '*.mjs' \))
+          done < <(find src test tools scripts -type f \( -name '*.js' -o -name '*.mjs' \))
           exit $fail
 
       - name: 确认零运行时依赖
@@ -54,64 +60,98 @@ jobs:
       - name: 存储层冒烟
         run: npm run smoke
 
-  # 打包：把仓库打成 tar.gz / zip，附在 release 上
-  package:
-    name: package
+  # ── 2) 打包（内置 Node 运行时）────────────────────────────────
+  # 每个目标平台单独打一份，产物里带 runtime/node，解压即用。
+  bundle:
+    name: bundle (${{ matrix.target }})
     runs-on: ubuntu-latest
     needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            platform: linux
+            arch: x64
+          - target: linux-arm64
+            platform: linux
+            arch: arm64
+          - target: win32-x64
+            platform: win32
+            arch: x64
+          - target: win32-arm64
+            platform: win32
+            arch: arm64
+          - target: darwin-x64
+            platform: darwin
+            arch: x64
+          - target: darwin-arm64
+            platform: darwin
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - name: 版本号
-        id: ver
-        run: |
-          V=$(node -p "require('./package.json').version")
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "打包版本 $V"
+      # 缓存官方 Node 压缩包：六份打包里有一半要重复下载同一个文件
+      - name: 缓存 Node 运行时包
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: node-runtime-${{ env.NODE_RUNTIME }}-${{ matrix.target }}
 
-      - name: 打 tar.gz
+      - name: 打包
         run: |
-          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
-          mkdir -p "dist/$NAME"
-          # 只带运行需要的东西：源码、脚本、文档
-          cp -r src "dist/$NAME/"
-          cp -r docs "dist/$NAME/" 2>/dev/null || true
-          cp -r tools "dist/$NAME/" 2>/dev/null || true
-          cp package.json README.md LICENSE start.sh start.bat "dist/$NAME/"
-          chmod +x "dist/$NAME/start.sh"
-          cd dist && tar czf "$NAME.tar.gz" "$NAME"
+          node scripts/bundle.mjs \
+            --platform ${{ matrix.platform }} \
+            --arch ${{ matrix.arch }} \
+            --node ${{ env.NODE_RUNTIME }}
 
-      - name: 打 zip（Windows 用户友好）
+      - name: 检查产物里确实有运行时
         run: |
-          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
-          cd dist && zip -r "$NAME.zip" "$NAME"
+          set -e
+          NAME="teleagent-helper-$(node -p "require('./package.json').version")-${{ matrix.target }}"
+          echo "=== 产物 ==="
+          ls -lh dist/ | grep -v '^total'
 
-      - name: 校验包内容
-        run: |
-          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
-          echo '=== tar.gz 内容 ==='
-          tar tzf "dist/$NAME.tar.gz" | head -20
-          echo
-          echo '=== 大小 ==='
-          ls -lh dist/*.tar.gz dist/*.zip
+          if [ -f "dist/$NAME.tar.gz" ]; then
+            echo "=== 内容（前 20 项）==="
+            tar tzf "dist/$NAME.tar.gz" | head -20
+            echo
+            echo "=== 必须有 runtime/node ==="
+            tar tzf "dist/$NAME.tar.gz" | grep -E 'runtime/(node|node\.exe)$'
+          else
+            echo "=== 内容（前 20 项）==="
+            python3 -c "
+          import zipfile, sys
+          z = zipfile.ZipFile('dist/$NAME.zip')
+          names = z.namelist()
+          for n in names[:20]: print(n)
+          print()
+          print('=== 必须有 runtime/node.exe ===')
+          hits = [n for n in names if n.endswith('runtime/node.exe')]
+          if not hits:
+              print('缺少 runtime/node.exe'); sys.exit(1)
+          print(hits[0])
+          "
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-packages
+          name: bundle-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.sha256
           retention-days: 30
 
-  # 只有打 tag 才发 release
+  # ── 3) 汇总产物 + 发 release ──────────────────────────────────
   release:
     name: release
     runs-on: ubuntu-latest
-    needs: package
+    needs: bundle
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -120,11 +160,18 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: release-packages
           path: dist
+          pattern: bundle-*
+          merge-multiple: true
 
-      - name: 列出产物
-        run: ls -lh dist/
+      - name: 汇总校验和
+        run: |
+          cd dist
+          ls -lh
+          echo
+          echo "=== 合并 SHA256 ==="
+          cat *.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: 发 release
         uses: softprops/action-gh-release@v2
@@ -132,20 +179,36 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           body: |
-            ## 安装
+            ## 不用装 Node，解压即用
 
-            需要 Node.js ≥ 20，零运行时依赖。
+            每个包都自带官方 Node.js `${{ env.NODE_RUNTIME }}` 运行时（只保留 node 本体，
+            不含 npm），所以目标机器不需要预先安装 Node。
+
+            | 平台 | 文件 |
+            |---|---|
+            | Windows x64 | `teleagent-helper-*-win32-x64.zip` |
+            | Windows ARM64 | `teleagent-helper-*-win32-arm64.zip` |
+            | Linux x64 | `teleagent-helper-*-linux-x64.tar.gz` |
+            | Linux ARM64 | `teleagent-helper-*-linux-arm64.tar.gz` |
+            | macOS Intel | `teleagent-helper-*-darwin-x64.tar.gz` |
+            | macOS Apple Silicon | `teleagent-helper-*-darwin-arm64.tar.gz` |
+
+            ## 启动
 
             ```bash
+            # Linux / macOS
             tar xzf teleagent-helper-*.tar.gz
             cd teleagent-helper-*
             ./start.sh          # 本机，打开 http://127.0.0.1:8799/
             ./start.sh lan      # 局域网，自动生成访问令牌
             ```
 
-            Windows 解压后运行 `start.bat`。
+            Windows 解压后双击 `start.bat`。
+
+            已经有 Node.js 20+ 的话，可以删掉 `runtime/` 目录，启动脚本会自动回退到系统的 node。
 
             ## 主要能力
 
@@ -156,4 +219,4 @@ jobs:
             - 面板显示剩余天数、到期时间、续期次数
             - 账号导入导出（meta 可分享 / full 含会话）
 
-            详细协议说明见 README。
+            协议细节见 README。
