@@ -15,6 +15,7 @@ import {
   privateDecrypt,
   constants as cryptoConstants,
 } from 'node:crypto';
+import { pkcs1v15Decrypt } from './helpers/pkcs1.mjs';
 
 import {
   normalizePhone,
@@ -106,14 +107,11 @@ test('rsaPasswordMessage 用 PKCS1v1.5 且能被私钥解开', () => {
   // 密文 hex 长度固定 256（RSA-1024 = 128 字节 = 256 hex）。
   assert.equal(hex.length, 256, `hex 长度应为 256，实际 ${hex.length}`);
 
-  // 用 PKCS1v1.5 私钥解密，必须还原出原文。
-  const decrypted = privateDecrypt(
-    {
-      key: privateKey,
-      padding: cryptoConstants.RSA_PKCS1_PADDING,
-    },
-    Buffer.from(hex, 'hex'),
-  );
+  // 解开 PKCS#1 v1.5 填充，必须还原出原文。
+  // 不用 privateDecrypt(RSA_PKCS1_PADDING)：Node 20 起该组合被禁（CVE-2023-46809），
+  // 与 Node 22/24 行为不一致。helper 用 NO_PADDING + 手工剥填充，
+  // 顺带验证块头必须是 00 02 —— 这本身就是「确实是 PKCS#1 v1.5」的硬证据。
+  const decrypted = pkcs1v15Decrypt(privateKey, Buffer.from(hex, 'hex'));
   assert.equal(decrypted.toString('utf8'), plaintext);
 });
 
@@ -180,15 +178,9 @@ test('手机号与验证码分别加密后都能独立解开', () => {
   const encPhone = rsaPasswordMessage(b64, prefix, '13800000001');
   const encCode = rsaPasswordMessage(b64, prefix, '123456');
 
-  const decPhone = privateDecrypt(
-    { key: privateKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
-    Buffer.from(encPhone.slice(prefix.length), 'hex'),
-  ).toString('utf8');
+  const decPhone = pkcs1v15Decrypt(privateKey, Buffer.from(encPhone.slice(prefix.length), 'hex')).toString('utf8');
 
-  const decCode = privateDecrypt(
-    { key: privateKey, padding: cryptoConstants.RSA_PKCS1_PADDING },
-    Buffer.from(encCode.slice(prefix.length), 'hex'),
-  ).toString('utf8');
+  const decCode = pkcs1v15Decrypt(privateKey, Buffer.from(encCode.slice(prefix.length), 'hex')).toString('utf8');
 
   assert.equal(decPhone, '13800000001');
   assert.equal(decCode, '123456');
