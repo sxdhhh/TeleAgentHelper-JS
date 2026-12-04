@@ -154,8 +154,8 @@ main{padding:20px;max-width:1280px;margin:0 auto}
 <div id="gate">
   <div class="box">
     <h1>TeleAgent 号池</h1>
-    <p>这个面板管理云电脑账号的保活与签到，需要访问令牌。</p>
-    <input id="gateToken" type="password" placeholder="访问令牌" autocomplete="off">
+    <p id="gateHint">这个面板管理云电脑账号的保活与签到，需要密码登录。</p>
+    <input id="gateToken" type="password" placeholder="面板密码" autocomplete="current-password">
     <div class="row">
       <button class="primary" id="gateGo" style="flex:1">进入</button>
     </div>
@@ -173,6 +173,8 @@ main{padding:20px;max-width:1280px;margin:0 auto}
   <button id="btnExport">导出</button>
   <button id="btnStartAll">全部开始</button>
   <button id="btnStopAll">全部停止</button>
+  <button id="btnPassword">改密码</button>
+  <button id="btnLogout">退出</button>
 </header>
 
 <main class="hidden" id="main">

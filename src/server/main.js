@@ -16,12 +16,14 @@
 import { parseArgs } from 'node:util';
 import { networkInterfaces } from 'node:os';
 
+import { createAuth } from './auth.js';
 import { createHttpServer } from './http.js';
 import { createRouter } from './routes.js';
 import { PoolManager } from '../pool/manager.js';
 import { loadPool } from '../pool/store.js';
 import { Logger } from '../logging/index.js';
 import { dataDir } from '../storage/index.js';
+import { resolvePassphrase } from '../storage/passphrase.js';
 
 const VERSION = '2.0.0';
 
@@ -32,11 +34,11 @@ const USAGE = `teleagent-server —— TeleAgent 云电脑助手服务
 选项:
   --port <端口>        监听端口（默认 8799）
   --host <地址>        监听地址（默认 127.0.0.1）
-                       非回环地址必须同时提供 --token
-  --token <令牌>       访问令牌；远程访问必填
+  --token <令牌>       可选，给脚本/自动化用的固定令牌（面板用密码登录）
   --concurrency <n>    同时保活的账号数上限（默认 4）
   --heartbeat <秒>     心跳间隔（默认 30）
-  --passphrase <口令>  读取已保存密码用的口令（也可用 TELEAGENT_PASSPHRASE）
+  --passphrase <口令>  可选，覆盖自动托管的凭据口令
+                       （不给就自动生成并存到数据目录，无需手动填写）
   --data-dir <目录>    覆盖数据目录
   --no-autostart       启动时不自动开始保活（只提供 API）
   --verbose            输出 debug 日志
@@ -106,14 +108,8 @@ export async function startServer(argv = process.argv.slice(2)) {
   const host = values.host || '127.0.0.1';
   const token = String(values.token || '').trim();
 
-  // 硬校验：非回环地址必须有 token。
-  if (!isLoopbackHost(host) && !token) {
-    throw new Error(
-      '监听非回环地址时必须提供 --token。\n' +
-        '这个服务持有账号登录态，裸暴露等于把账号送人。\n' +
-        '生成一个：node -e "console.log(require(\'crypto\').randomBytes(24).toString(\'base64url\'))"',
-    );
-  }
+  // 面板密码：始终启用。不再要求用户去粘贴 32 位随机 token。
+  // `--token` 保留给脚本/自动化，是**额外**的一条凭证通道。
   if (token && token.length < 16) {
     throw new Error('--token 太短（至少 16 个字符），短 token 可以被暴力猜出来');
   }
@@ -122,6 +118,11 @@ export async function startServer(argv = process.argv.slice(2)) {
     level: values.verbose ? 'debug' : 'info',
     // 服务模式默认不往控制台刷日志，避免把启动信息淹掉；面板能看到。
     console: values.verbose,
+  });
+
+  const auth = createAuth({
+    dir: dataDir(),
+    log: (level, message, extra) => logger[level]?.(message, extra),
   });
 
   // 环形缓冲：保留最近 500 行给面板展示。
@@ -140,7 +141,13 @@ export async function startServer(argv = process.argv.slice(2)) {
         }`,
       );
     },
-    passphrase: values.passphrase,
+    // 口令自动托管：用户不用填，服务端自己生成并落盘（0600）。
+    // 显式 --passphrase / TELEAGENT_PASSPHRASE 仍然优先，行为向后兼容。
+    passphrase: resolvePassphrase({
+      dir: dataDir(),
+      passphrase: values.passphrase,
+      log: (level, message, extra) => logger[level]?.(message, extra),
+    }).passphrase,
     concurrency: Number.parseInt(values.concurrency || '4', 10),
     heartbeatInterval: values.heartbeat
       ? Number.parseInt(values.heartbeat, 10) * 1000
@@ -160,10 +167,12 @@ export async function startServer(argv = process.argv.slice(2)) {
       requiresToken: Boolean(token),
     }),
     recentLogs: () => recent.slice(),
+    auth,
   });
 
   const { server, hub } = createHttpServer({
     handler: router,
+    auth,
     token,
     log: (level, message, extra) => logger[level]?.(message, extra),
   });
@@ -198,10 +207,11 @@ export async function startServer(argv = process.argv.slice(2)) {
   }
   lines.push('');
   lines.push(`  数据目录   ${dataDir()}`);
-  lines.push(`  访问令牌   ${token ? '已启用' : '未启用（仅本机）'}`);
+  lines.push(`  面板密码   ${auth.mustChange ? '默认 admin（请登录后立即修改）' : '已自定义'}`);
+  if (token) lines.push('  脚本令牌   已启用（--token）');
   lines.push('');
-  if (token) {
-    lines.push('  首次打开面板需要输入令牌，或在地址后加 ?token=<令牌>');
+  if (auth.mustChange) {
+    lines.push('  首次登录用密码 admin，进去后在右上角改掉。');
     lines.push('');
   }
   process.stdout.write(`${lines.join('\n')}\n`);

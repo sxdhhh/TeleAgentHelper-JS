@@ -83,7 +83,7 @@ npm run bundle:local            # 不下载，拿当前 node 顶替（只看结�
 # 本机服务（只听 127.0.0.1）
 ./start.sh
 
-# 局域网（自动生成访问令牌）
+# 局域网（面板用密码登录）
 ./start.sh lan
 
 # 停止 / 查看状态
@@ -95,22 +95,31 @@ Windows 用 `start.bat`，参数同构。
 
 打开 <http://127.0.0.1:8799/> 就是管理面板。
 
+**首次登录用密码 `admin`，进去后在右上角「改密码」改掉。**
+
 直接跑服务：
 
 ```bash
 node src/server/main.js \
   --port 8799 \
-  --host 0.0.0.0 --token <至少16字符> \
+  --host 0.0.0.0 \
   --concurrency 4 \
-  --heartbeat 30 \
-  --passphrase <凭据加密口令>
+  --heartbeat 30
 ```
 
-### 安全模型（硬校验，不可跳过）
+### 安全模型
 
-非回环地址**必须**提供 `--token` 且长度 ≥16，否则拒绝启动。令牌比较用
-`timingSafeEqual`。API 与 SSE 都鉴权（SSE 走 `?token=`，因为 `EventSource`
-不能设自定义头）。面板 HTML 与静态资源不鉴权，因为它们不含敏感数据。
+**面板用密码登录**，不再要求粘贴随机令牌：
+
+- 首次启动自动建默认密码 `admin`，标记「待修改」，面板会一直提示改
+- 密码用 scrypt（N=2^15）派生后存 `panel-auth.json`，不存明文
+- 登录成功发随机会话凭证（内存态，7 天滑动续期），走
+  `Authorization: Bearer`；SSE 走 `?token=`（`EventSource` 不能设自定义头）
+- 改密码后**所有会话立即失效**，必须重新登录
+- 同一 IP 连续失败 3 次起退避（1s→2s→4s…上限 5 分钟），退避期内正确密码也拒绝
+- 面板 HTML 与静态资源不鉴权，因为它们不含敏感数据
+
+`--token <至少16字符>` 仍然支持，是给脚本/自动化的**额外**通道，与面板密码并存。
 
 ---
 
@@ -189,15 +198,18 @@ node tools/login-sms.mjs verify <验证码>    # 提交换票（可换进程/换
 ## 无人值守
 
 ```bash
-# 1) 登录时保存凭据（用口令加密，口令本身不落盘）
-#    面板勾选「保存密码以便自动重登」，或 API 传 savePassword + passphrase
-
-# 2) 启动时把同一口令放进环境变量
-TELEAGENT_PASSPHRASE=<口令> node src/server/main.js
+# 面板勾选「保存密码以便自动重登」，或 API 传 {"password":"...","savePassword":true}
+# 就完了 —— 不需要填口令，也不需要设环境变量。
 ```
 
+口令由服务端自动生成并存到数据目录（`teleagent-passphrase.key`，权限 0600），
+启动时自动加载。用户看不到也不需要知道它。
+
 session 丢失时，`startAccount` 会先查 `cred.enc`，有密码就自动重登一次；
-没有才标记「未登录」，并在面板上写明缺的是口令还是密码。
+没有才标记「未登录」。
+
+如需覆盖自动口令（多机共享同一份凭据时），仍可用
+`--passphrase` 或 `TELEAGENT_PASSPHRASE`，优先级高于自动托管。
 
 ---
 
@@ -234,6 +246,10 @@ node tools/e2e-sms.mjs <手机号>                  # 交互式：发码→输�
 
 | 端点 | 说明 |
 |---|---|
+| `GET /api/auth/status` | 是否需要登录、是否还是默认密码（公开） |
+| `POST /api/auth/login` | 面板密码登录，返回会话凭证（公开） |
+| `POST /api/auth/logout` | 退出登录 |
+| `POST /api/auth/password` | 修改面板密码（改完所有会话失效） |
 | `GET /api/info` | 服务信息 |
 | `GET/POST /api/accounts` | 列表 / 新增 |
 | `PATCH/DELETE /api/accounts/:id` | 改标签或启用状态 / 删除 |
@@ -248,6 +264,8 @@ node tools/e2e-sms.mjs <手机号>                  # 交互式：发码→输�
 | `DELETE /api/accounts/:id/credential` | 删除凭据 |
 | `DELETE /api/accounts/:id/session` | 删除会话 |
 | `GET /api/accounts/:id/status` | 实时状态（含积分、实例） |
+| `POST /api/accounts/:id/connect` | 一键远控：取一次性连接地址（需实例运行中） |
+| `POST /api/accounts/:id/start` | 启动云电脑实例 |
 | `GET /api/accounts/:id/export` | 导出单个 |
 | `GET /api/accounts/export?full=0\|1` | 批量导出 |
 | `POST /api/accounts/import` | 导入 |

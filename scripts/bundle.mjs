@@ -52,6 +52,9 @@ const TARGETS = {
   'darwin-arm64': { os: 'darwin', arch: 'arm64', ext: 'tar.gz', dir: 'darwin-arm64' },
   'win32-x64': { os: 'win32', arch: 'x64', ext: 'zip', dir: 'win-x64' },
   'win32-arm64': { os: 'win32', arch: 'arm64', ext: 'zip', dir: 'win-arm64' },
+  // 32 位 Windows 仍在用（老机器、部分政企终端）。官方有 win-x86 包，
+  // 但注意 Node 的 win-x86 只到某个大版本就停了 —— 已确认 v22.23.5 存在。
+  'win32-ia32': { os: 'win32', arch: 'ia32', ext: 'zip', dir: 'win-x86' },
 };
 
 // ── 小工具 ──────────────────────────────────────────────────────

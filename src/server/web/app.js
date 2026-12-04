@@ -14,6 +14,10 @@ const state = {
   accounts: [],
   filter: '',
   events: null,
+  /** 是否还在用默认密码（服务端下发，用于提示改密）。 */
+  mustChange: false,
+  /** 已在处理 401 回登录页，防止多个并发请求重复 reload。 */
+  relogging: false,
 };
 
 // ── 工具 ──────────────────────────────────────────────────────
@@ -28,6 +32,20 @@ async function api(path, options = {}) {
 
   const response = await fetch(path, { ...options, headers });
   const type = response.headers.get('content-type') || '';
+
+  // 401 = 会话失效（服务重启、改过密码、token 过期）。
+  // 必须全局踢回登录页：否则用户点了按钮只看到一句 toast，
+  // 界面还停留在"已登录"的样子，完全不知道要重新登录。
+  if (response.status === 401) {
+    state.token = '';
+    localStorage.removeItem('teleagent.token');
+    if (!state.relogging) {
+      state.relogging = true;
+      toast('登录已过期，请重新登录', 'err');
+      setTimeout(() => location.reload(), 600);
+    }
+    throw new Error('未登录或登录已过期');
+  }
 
   if (!type.includes('application/json')) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -165,13 +183,15 @@ function cardHtml(account) {
       ${err}
       ${refreshErr}
       <div class="actions">
-        <button data-act="login">登录</button>
+        <button data-act="remote" class="primary" title="在浏览器里打开云电脑远控">远控</button>
+        <button data-act="start" title="启动云电脑实例">启动</button>
+        <button data-act="login">${account.status === 'running' ? '重登' : '登录'}</button>
+        <button data-act="detail">详情</button>
         <button data-act="signin">签到</button>
         <button data-act="keepalive">保活</button>
         <button data-act="refresh" title="立即续期登录态（不看剩余天数）">续期</button>
         <button data-act="toggle">${account.enabled === false ? '启用' : '停用'}</button>
-        <button data-act="export">导出</button>
-        <button data-act="delete" class="danger">删除</button>
+        <button data-act="more" title="更多操作">更多</button>
       </div>
     </div>`;
 }
@@ -402,145 +422,97 @@ function closeModal() {
   $('#modalBox').innerHTML = '';
 }
 
-/** 添加账号。 */
-function modalAdd() {
-  openModal(`
-    <h2>添加账号</h2>
-    <p class="hint">填 TeleAgent 登录账号（www.teleai.com.cn 的账号，不是平台账号）。</p>
-    <div class="field">
-      <label>账号</label>
-      <input id="mUser" placeholder="手机号 / 账号" autocomplete="off">
-    </div>
-    <div class="field">
-      <label>显示名（可选）</label>
-      <input id="mLabel" placeholder="留空则用账号" autocomplete="off">
-    </div>
-    <div class="modal-actions">
-      <button data-close>取消</button>
-      <button class="primary" id="mOk">添加</button>
-    </div>
-  `);
-
-  const submit = async () => {
-    const username = $('#mUser').value.trim();
-    if (!username) {
-      toast('账号不能为空', 'err');
-      return;
-    }
-    try {
-      await api('/api/accounts', {
-        method: 'POST',
-        body: JSON.stringify({ username, label: $('#mLabel').value.trim() }),
-      });
-      closeModal();
-      toast('已添加，接下来请点「登录」', 'ok');
-      await refresh();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  };
-
-  $('#mOk').addEventListener('click', submit);
-  $('#mUser').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submit();
-  });
-  $('#mUser').focus();
-}
-
-/** 登录某账号。 */
-function modalLogin(id) {
-  const account = state.accounts.find((a) => a.id === id);
-  if (!account) return;
-
-  openModal(`
-    <h2>登录 ${esc(account.label || account.username)}</h2>
-    <p class="hint">选择登录方式。账号密码会自动过滑块；短信验证码需要你收一下短信。</p>
-
-    <div class="tabs" id="loginTabs">
+/**
+ * 登录表单的 HTML。
+ *
+ * 「添加账号」和「登录」共用同一份表单 —— 添加时也要能直接登录，
+ * 否则用户加完账号看到「需登录」还要再点一次按钮，等于白加。
+ *
+ * 用 data-role 而不是 id：同一个页面可能同时存在多份表单，id 会撞。
+ *
+ * @param {object} [options]
+ * @param {string} [options.phone] 短信面板的默认手机号
+ */
+function loginFormHtml({ phone = '' } = {}) {
+  return `
+    <div class="tabs" data-role="tabs">
       <button class="tab active" data-tab="password">账号密码</button>
       <button class="tab" data-tab="sms">短信验证码</button>
     </div>
 
-    <!-- 账号密码 -->
-    <div id="panePassword">
+    <div data-pane="password">
       <div class="field">
         <label>密码</label>
-        <input id="mPass" type="password" autocomplete="off">
+        <input data-role="pass" type="password" autocomplete="current-password">
       </div>
       <div class="field">
         <label class="check">
-          <input type="checkbox" id="mSave"> 保存密码以便自动重登
+          <input type="checkbox" data-role="save" checked> 保存密码以便自动重登
         </label>
-      </div>
-      <div class="field hidden" id="mPassWrap">
-        <label>加密口令</label>
-        <input id="mPhrase" type="password" autocomplete="off">
         <div class="help">
-          口令用来加密保存的密码，本身不落盘。启动服务时要传同一个口令
-          （<code>--passphrase</code> 或环境变量 <code>TELEAGENT_PASSPHRASE</code>）
-          才能自动重登。
+          勾选后密码会加密存到本机数据目录，登录态失效时自动重登。
+          不需要额外填口令 —— 服务端已自动托管。
         </div>
       </div>
     </div>
 
-    <!-- 短信验证码 -->
-    <div id="paneSms" class="hidden">
+    <div data-pane="sms" class="hidden">
       <div class="field">
         <label>手机号</label>
-        <input id="mPhone" value="${esc(account.username)}" autocomplete="off">
+        <input data-role="phone" value="${esc(phone)}" autocomplete="tel">
         <div class="help">默认用账号名。若账号名不是手机号，这里改一下。</div>
       </div>
       <div class="field">
-        <button id="mSendSms">获取验证码</button>
-        <span id="mSmsStatus" class="help" style="margin-left:8px"></span>
+        <button data-role="sendSms">获取验证码</button>
+        <span data-role="smsStatus" class="help" style="margin-left:8px"></span>
       </div>
       <div class="field">
         <label>验证码</label>
-        <input id="mCode" inputmode="numeric" maxlength="8" autocomplete="one-time-code"
-               placeholder="收到后填这里">
-      </div>
-      <div class="field">
-        <label class="check">
-          <input type="checkbox" id="mSmsSave"> 同时保存密码（短信登录不需要密码，可跳过）
-        </label>
+        <input data-role="code" inputmode="numeric" maxlength="8"
+               autocomplete="one-time-code" placeholder="收到后填这里">
       </div>
       <div class="help" style="color:var(--warn)">
-        注意：短信登录成功后，若服务端要求浏览器完成换票，可能会提示「需要浏览器」。
-        遇到这种情况请改用账号密码登录。
+        短信登录由服务端完成换票。若返回「需要浏览器」，请改用账号密码登录。
       </div>
-    </div>
+    </div>`;
+}
 
-    <div class="modal-actions">
-      <button data-close>取消</button>
-      <button class="primary" id="mOk">登录</button>
-    </div>
-  `);
-
-  // ── tab 切换 ──
+/**
+ * 绑定登录表单的交互。
+ *
+ * @param {HTMLElement} root 表单所在容器
+ * @param {object} options
+ * @param {() => Promise<string>} options.ensureAccount
+ *   返回账号 id。添加流程里这里会先建账号再返回；
+ *   登录流程里直接返回已有 id。发码和提交都要用它。
+ * @returns {{ submit: () => Promise<void> }}
+ */
+function bindLoginForm(root, { ensureAccount }) {
+  const role = (name) => root.querySelector(`[data-role="${name}"]`);
+  const pane = (name) => root.querySelector(`[data-pane="${name}"]`);
   let mode = 'password';
-  for (const tab of document.querySelectorAll('#loginTabs .tab')) {
+
+  for (const tab of root.querySelectorAll('[data-role="tabs"] .tab')) {
     tab.addEventListener('click', () => {
       mode = tab.dataset.tab;
-      for (const other of document.querySelectorAll('#loginTabs .tab')) {
+      for (const other of root.querySelectorAll('[data-role="tabs"] .tab')) {
         other.classList.toggle('active', other === tab);
       }
-      $('#panePassword').classList.toggle('hidden', mode !== 'password');
-      $('#paneSms').classList.toggle('hidden', mode !== 'sms');
-      $('#mOk').textContent = mode === 'sms' ? '验证并登录' : '登录';
+      pane('password').classList.toggle('hidden', mode !== 'password');
+      pane('sms').classList.toggle('hidden', mode !== 'sms');
     });
   }
 
-  $('#mSave').addEventListener('change', (e) => {
-    $('#mPassWrap').classList.toggle('hidden', !e.target.checked);
-  });
-
   // ── 发验证码 ──
-  let sendCooldown = 0;
-  $('#mSendSms').addEventListener('click', async () => {
-    const button = $('#mSendSms');
+  //
+  // 发码必须带账号 id（服务端按 id 存 pending 会话），
+  // 所以添加流程里点这一下会先把账号建出来 —— 建账号是幂等的，重复点不会重复建。
+  let cooldownTimer = null;
+  role('sendSms').addEventListener('click', async () => {
+    const button = role('sendSms');
     if (button.disabled) return;
 
-    const phone = $('#mPhone').value.trim();
+    const phone = role('phone').value.trim();
     if (!phone) {
       toast('手机号不能为空', 'err');
       return;
@@ -548,89 +520,399 @@ function modalLogin(id) {
 
     button.disabled = true;
     button.textContent = '发送中…';
-    $('#mSmsStatus').textContent = '';
+    role('smsStatus').textContent = '';
 
     try {
+      const id = await ensureAccount();
       const result = await api(`/api/accounts/${encodeURIComponent(id)}/sms/send`, {
         method: 'POST',
         body: JSON.stringify({ phone }),
       });
-      $('#mSmsStatus').textContent = `已发送到 ${result.phone}，${result.hint}`;
+      role('smsStatus').textContent = `已发送到 ${result.phone}，${result.hint}`;
       toast('验证码已发送', 'ok');
 
       // 60 秒冷却，避免用户狂点把号码打到风控。
-      sendCooldown = 60;
-      const tick = setInterval(() => {
-        sendCooldown -= 1;
-        if (sendCooldown <= 0) {
-          clearInterval(tick);
+      let left = 60;
+      clearInterval(cooldownTimer);
+      cooldownTimer = setInterval(() => {
+        left -= 1;
+        if (left <= 0) {
+          clearInterval(cooldownTimer);
           button.disabled = false;
           button.textContent = '重新获取';
         } else {
-          button.textContent = `${sendCooldown}s 后可重发`;
+          button.textContent = `${left}s 后可重发`;
         }
       }, 1000);
     } catch (err) {
       toast(err.message, 'err');
-      $('#mSmsStatus').textContent = err.message;
+      role('smsStatus').textContent = err.message;
       button.disabled = false;
       button.textContent = '获取验证码';
     }
   });
 
-  // ── 提交 ──
-  $('#mOk').addEventListener('click', async () => {
-    const button = $('#mOk');
-    button.disabled = true;
-    const original = button.textContent;
-    button.textContent = '处理中…';
+  /** 提交登录。抛错交给调用方决定怎么显示。 */
+  async function submit() {
+    const id = await ensureAccount();
 
+    if (mode === 'password') {
+      const password = role('pass').value;
+      if (!password) throw new Error('密码不能为空');
+
+      // 不再要用户填口令：服务端已自动托管（见 storage/passphrase.js）。
+      await api(`/api/accounts/${encodeURIComponent(id)}/login`, {
+        method: 'POST',
+        body: JSON.stringify({ password, savePassword: role('save').checked }),
+      });
+      return;
+    }
+
+    const code = role('code').value.trim();
+    if (!code) throw new Error('验证码不能为空');
+    await api(`/api/accounts/${encodeURIComponent(id)}/sms/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  return { submit };
+}
+
+/** 添加账号：建号 + 直接登录，一步到位。 */
+async function modalAdd() {
+  openModal(`
+    <h2>添加账号</h2>
+    <p class="hint">
+      填 TeleAgent 登录账号（www.teleai.com.cn 的账号），选一种登录方式直接登录。
+      账号密码会自动过滑块，短信需要你收一下验证码。
+    </p>
+    <div class="field">
+      <label>账号</label>
+      <input data-role="user" placeholder="手机号 / 账号" autocomplete="username">
+    </div>
+    <div class="field">
+      <label>显示名（可选）</label>
+      <input data-role="label" placeholder="留空则用账号" autocomplete="off">
+    </div>
+    ${loginFormHtml()}
+    <div class="modal-actions">
+      <button data-close>取消</button>
+      <button class="primary" data-role="ok">添加并登录</button>
+    </div>
+  `);
+
+  const box = $('#modalBox');
+  const user = box.querySelector('[data-role="user"]');
+  const ok = box.querySelector('[data-role="ok"]');
+
+  /** 建账号（幂等）并返回 id。 */
+  const ensureAccount = async () => {
+    const username = user.value.trim();
+    if (!username) throw new Error('账号不能为空');
+    const result = await api('/api/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        label: box.querySelector('[data-role="label"]').value.trim(),
+      }),
+    });
+    // 立刻把卡片画出来，用户能看见自己加的号在列表里。
+    await refresh();
+    return result.account.id;
+  };
+
+  const form = bindLoginForm(box, { ensureAccount });
+
+  user.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') ok.click();
+  });
+  user.focus();
+
+  ok.addEventListener('click', async () => {
+    const original = ok.textContent;
+    ok.disabled = true;
+    ok.textContent = '登录中…';
     try {
-      if (mode === 'password') {
-        const password = $('#mPass').value;
-        if (!password) {
-          toast('密码不能为空', 'err');
-          button.disabled = false;
-          button.textContent = original;
-          return;
-        }
-        const savePassword = $('#mSave').checked;
-        const passphrase = $('#mPhrase').value;
-        if (savePassword && !passphrase) {
-          toast('勾选保存密码时必须填口令', 'err');
-          button.disabled = false;
-          button.textContent = original;
-          return;
-        }
-        await api(`/api/accounts/${encodeURIComponent(id)}/login`, {
-          method: 'POST',
-          body: JSON.stringify({ password, savePassword, passphrase }),
-        });
-      } else {
-        const code = $('#mCode').value.trim();
-        if (!code) {
-          toast('验证码不能为空', 'err');
-          button.disabled = false;
-          button.textContent = original;
-          return;
-        }
-        await api(`/api/accounts/${encodeURIComponent(id)}/sms/verify`, {
-          method: 'POST',
-          body: JSON.stringify({ code }),
-        });
-      }
+      await form.submit();
+      closeModal();
+      toast('添加并登录成功', 'ok');
+      await refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+      // 账号可能已经建好了 —— 刷新一次让用户能看到卡片并重试登录。
+      await refresh().catch(() => {});
+      ok.disabled = false;
+      ok.textContent = original;
+    }
+  });
+}
 
+/** 登录已有账号。 */
+async function modalLogin(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return;
+
+  // 之前发过码还没提交？提示一下，避免用户重复发把额度打光。
+  let pending = false;
+  try {
+    const result = await api(`/api/accounts/${encodeURIComponent(id)}/sms/pending`);
+    pending = Boolean(result.pending);
+  } catch {
+    // 查不到就不提示，不影响登录。
+  }
+
+  openModal(`
+    <h2>登录 ${esc(account.label || account.username)}</h2>
+    <p class="hint">
+      选择登录方式。账号密码会自动过滑块；短信验证码需要你收一下短信。
+      ${pending ? '<br><b style="color:var(--warn)">还有一条待用的短信会话，直接填验证码即可。</b>' : ''}
+    </p>
+    ${loginFormHtml({ phone: account.username })}
+    <div class="modal-actions">
+      <button data-close>取消</button>
+      <button class="primary" data-role="ok">登录</button>
+    </div>
+  `);
+
+  const box = $('#modalBox');
+  const ok = box.querySelector('[data-role="ok"]');
+  const form = bindLoginForm(box, { ensureAccount: async () => id });
+
+  ok.addEventListener('click', async () => {
+    const original = ok.textContent;
+    ok.disabled = true;
+    ok.textContent = '登录中…';
+    try {
+      await form.submit();
       closeModal();
       toast('登录成功', 'ok');
       await refresh();
     } catch (err) {
       toast(err.message, 'err');
-      button.disabled = false;
-      button.textContent = original;
+      await refresh().catch(() => {});
+      ok.disabled = false;
+      ok.textContent = original;
     }
   });
 
-  $('#mPass')?.focus();
+  box.querySelector('[data-role="pass"]')?.focus();
+}
+
+/** 实时详情：积分 / 实例 / 签到。对应 GET /api/accounts/:id/status */
+async function modalDetail(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  openModal(`
+    <h2>详情 ${esc(account?.label || account?.username || '')}</h2>
+    <p class="hint">正在向服务端拉取实时状态…</p>
+  `);
+  const box = $('#modalBox');
+
+  try {
+    const data = await api(`/api/accounts/${encodeURIComponent(id)}/status`);
+
+    const rows = [
+      ['积分', data.points === null ? '取不到' : String(data.points)],
+      ['今日签到', data.signedToday === null ? '未知' : data.signedToday ? '已领取' : '未领取'],
+      ['实例数', String((data.instances || []).length)],
+    ];
+    const rowsHtml = rows
+      .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`)
+      .join('');
+
+    const instances = (data.instances || []).length
+      ? (data.instances || [])
+          .map((inst, index) => {
+            const name = inst.name || inst.instanceId || inst.id || `实例 ${index + 1}`;
+            const status = inst.status === undefined ? '?' : String(inst.status);
+            return `<div class="sub">${esc(name)} · status=${esc(status)}</div>`;
+          })
+          .join('')
+      : '<div class="sub">没有实例</div>';
+
+    const errors = (data.errors || []).length
+      ? `<div class="sub" style="color:var(--err)">${esc(data.errors.join('；'))}</div>`
+      : '';
+
+    box.innerHTML = `
+      <h2>详情 ${esc(account?.label || account?.username || '')}</h2>
+      <p class="hint">直接向平台查询的实时状态。</p>
+      <dl class="meta">${rowsHtml}</dl>
+      <div class="field" style="margin-top:14px">
+        <label>云电脑实例</label>
+        ${instances}
+      </div>
+      ${errors}
+      <div class="modal-actions"><button data-close>关闭</button></div>
+    `;
+  } catch (err) {
+    box.innerHTML = `
+      <h2>详情</h2>
+      <p class="hint" style="color:var(--err)">${esc(err.message)}</p>
+      <div class="modal-actions"><button data-close>关闭</button></div>
+    `;
+  }
+}
+
+/** 改名。对应 PATCH /api/accounts/:id */
+function modalRename(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return;
+
+  openModal(`
+    <h2>改名</h2>
+    <p class="hint">只改面板显示名，不影响登录用的账号。</p>
+    <div class="field">
+      <label>显示名</label>
+      <input data-role="label" value="${esc(account.label || account.username)}">
+    </div>
+    <div class="modal-actions">
+      <button data-close>取消</button>
+      <button class="primary" data-role="ok">保存</button>
+    </div>
+  `);
+
+  const box = $('#modalBox');
+  const input = box.querySelector('[data-role="label"]');
+  input.focus();
+  input.select();
+
+  box.querySelector('[data-role="ok"]').addEventListener('click', async () => {
+    try {
+      await api(`/api/accounts/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ label: input.value.trim() }),
+      });
+      closeModal();
+      toast('已改名', 'ok');
+      await refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
+/** 保存密码。对应 POST /api/accounts/:id/credential */
+function modalCredential(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return;
+
+  openModal(`
+    <h2>保存密码</h2>
+    <p class="hint">
+      密码会加密存到本机数据目录，登录态失效时自动重登。
+      不需要填口令 —— 服务端已自动托管。
+    </p>
+    <div class="field">
+      <label>密码</label>
+      <input data-role="pass" type="password" autocomplete="off">
+    </div>
+    <div class="modal-actions">
+      <button data-close>取消</button>
+      <button class="primary" data-role="ok">保存</button>
+    </div>
+  `);
+
+  const box = $('#modalBox');
+  box.querySelector('[data-role="pass"]').focus();
+
+  box.querySelector('[data-role="ok"]').addEventListener('click', async () => {
+    try {
+      await api(`/api/accounts/${encodeURIComponent(id)}/credential`, {
+        method: 'POST',
+        body: JSON.stringify({
+          password: box.querySelector('[data-role="pass"]').value,
+        }),
+      });
+      closeModal();
+      toast('密码已加密保存', 'ok');
+      await refresh();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
+/** 「更多操作」：把低频动作收进来，卡片上只留常用的。 */
+function modalMore(id) {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return;
+
+  openModal(`
+    <h2>${esc(account.label || account.username)}</h2>
+    <p class="hint">更多操作</p>
+    <div class="actions" style="gap:9px">
+      <button data-more="detail">查看详情</button>
+      <button data-more="rename">改名</button>
+      <button data-more="credential">保存密码</button>
+      <button data-more="forget" class="danger">删除已存密码</button>
+      <button data-more="logout" class="danger">清空登录态</button>
+      <button data-more="export">导出配置</button>
+      <button data-more="delete" class="danger">删除账号</button>
+    </div>
+    <div class="modal-actions"><button data-close>关闭</button></div>
+  `);
+
+  const box = $('#modalBox');
+
+  box.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-more]');
+    if (!button) return;
+    const action = button.dataset.more;
+
+    if (action === 'detail') return modalDetail(id);
+    if (action === 'rename') return modalRename(id);
+    if (action === 'credential') return modalCredential(id);
+
+    if (action === 'export') {
+      const url = `/api/accounts/${encodeURIComponent(id)}/export?full=0&token=${encodeURIComponent(state.token)}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+
+    if (action === 'forget') {
+      if (!confirm('删除已保存的密码？之后无法自动重登。')) return;
+      try {
+        await api(`/api/accounts/${encodeURIComponent(id)}/credential`, { method: 'DELETE' });
+        closeModal();
+        toast('已删除保存的密码', 'ok');
+        await refresh();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'logout') {
+      if (!confirm('清空登录态？之后需要重新登录。')) return;
+      try {
+        await api(`/api/accounts/${encodeURIComponent(id)}/session`, { method: 'DELETE' });
+        closeModal();
+        toast('已清空登录态', 'ok');
+        await refresh();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+      return;
+    }
+
+    if (action === 'delete') {
+      if (!confirm(`确定删除账号 ${account.username}？本地会话与凭据都会删掉。`)) return;
+      try {
+        await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        closeModal();
+        toast('已删除', 'ok');
+        await refresh();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  });
 }
 
 /** 导入。 */
@@ -762,6 +1044,37 @@ async function onCardAction(id, act, button) {
         modalLogin(id);
         return;
 
+      // 一键远控：直接在新标签打开云电脑网页端。
+      case 'remote':
+        await openRemote(id, button);
+        return;
+
+      case 'start': {
+        button.disabled = true;
+        const original = button.textContent;
+        button.textContent = '启动中…';
+        try {
+          const result = await api(`/api/accounts/${encodeURIComponent(id)}/start`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          toast(result.already ? '云电脑已经在运行' : '已发起启动，约 1 分钟后可远控', 'ok');
+        } finally {
+          button.disabled = false;
+          button.textContent = original;
+        }
+        await refresh();
+        return;
+      }
+
+      case 'detail':
+        modalDetail(id);
+        return;
+
+      case 'more':
+        modalMore(id);
+        return;
+
       case 'signin': {
         button.disabled = true;
         button.textContent = '签到中…';
@@ -816,24 +1129,6 @@ async function onCardAction(id, act, button) {
         break;
       }
 
-      case 'export': {
-        const url = `/api/accounts/${encodeURIComponent(id)}/export?full=0&token=${encodeURIComponent(state.token)}`;
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = '';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        return;
-      }
-
-      case 'delete': {
-        if (!confirm(`确定删除账号 ${account.username}？本地会话与凭据都会删掉。`)) return;
-        await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        toast('已删除', 'ok');
-        break;
-      }
-
       default:
         return;
     }
@@ -883,19 +1178,26 @@ async function pollLogs() {
   }
 }
 
-/** 进入面板。 */
+/** 进入面板（token 已是服务端会话凭证）。 */
 async function enter(token) {
   state.token = token;
-  localStorage.setItem('teleagent.token', token);
 
-  // 先验证 token 是否有效。
+  // 先验证凭证是否有效。
+  //
+  // 必须打「需要登录」的接口。原来这里打的是 /api/info —— 那是公开接口，
+  // 服务端不做鉴权，于是任何假 token 都能拿到 200，等于压根没校验：
+  // 页面会以为登录成功，等真正发业务请求时才 401。
   try {
-    await api('/api/info');
+    await api('/api/accounts');
   } catch (err) {
+    state.token = '';
     localStorage.removeItem('teleagent.token');
-    $('#gateErr').textContent = err.message.includes('401') ? '令牌不正确' : err.message;
+    const expired = err.message.includes('401') || err.message.includes('未登录');
+    $('#gateErr').textContent = expired ? '登录已过期，请重新登录' : err.message;
     return false;
   }
+
+  localStorage.setItem('teleagent.token', token);
 
   $('#gate').classList.add('hidden');
   $('#bar').classList.remove('hidden');
@@ -905,21 +1207,150 @@ async function enter(token) {
   connectEvents();
   pollLogs();
   setInterval(pollLogs, 5000);
+
+  // 还在默认密码就提醒改。
+  if (state.mustChange) {
+    toast('当前是默认密码 admin，建议右上角「改密码」', 'err');
+  }
   return true;
+}
+
+/** 用密码登录。 */
+async function loginWithPassword(password) {
+  const response = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await response.json();
+  if (!response.ok || data?.ok === false) {
+    throw new Error(data?.error || `HTTP ${response.status}`);
+  }
+  state.mustChange = Boolean(data.mustChange);
+  return data.token;
+}
+
+/** 改密码。成功后所有会话失效，回到登录页。 */
+function modalChangePassword() {
+  openModal(`
+    <h2>修改面板密码</h2>
+    <p class="hint">改完所有已登录的会话都会失效，需要用新密码重新登录。</p>
+    <div class="field">
+      <label>当前密码</label>
+      <input data-role="old" type="password" autocomplete="current-password">
+    </div>
+    <div class="field">
+      <label>新密码</label>
+      <input data-role="new" type="password" autocomplete="new-password">
+      <div class="help">至少 4 位。建议别用 admin。</div>
+    </div>
+    <div class="field">
+      <label>再输一次</label>
+      <input data-role="again" type="password" autocomplete="new-password">
+    </div>
+    <div class="modal-actions">
+      <button data-close>取消</button>
+      <button class="primary" data-role="ok">修改</button>
+    </div>
+  `);
+
+  const box = $('#modalBox');
+  box.querySelector('[data-role="old"]').focus();
+
+  box.querySelector('[data-role="ok"]').addEventListener('click', async () => {
+    const oldPassword = box.querySelector('[data-role="old"]').value;
+    const newPassword = box.querySelector('[data-role="new"]').value;
+    const again = box.querySelector('[data-role="again"]').value;
+
+    if (newPassword !== again) {
+      toast('两次输入的新密码不一致', 'err');
+      return;
+    }
+
+    try {
+      await api('/api/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ oldPassword, newPassword }),
+      });
+      closeModal();
+      toast('密码已修改，请用新密码登录', 'ok');
+      // 会话已全部失效，主动回到登录页。
+      state.token = '';
+      state.mustChange = false;
+      localStorage.removeItem('teleagent.token');
+      location.reload();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+}
+
+/** 一键远控：申请一次性连接地址并新开标签页。 */
+async function openRemote(id, button) {
+  const account = state.accounts.find((a) => a.id === id);
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '连接中…';
+
+  try {
+    const result = await api(`/api/accounts/${encodeURIComponent(id)}/connect`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+
+    if (!result.ok) {
+      // 实例没在运行：给出明确出路，而不是只报错。
+      if (result.needsStart) {
+        const yes = confirm(`${result.error}\n\n现在帮你启动云电脑吗？（开机约需 1 分钟）`);
+        if (yes) {
+          await api(`/api/accounts/${encodeURIComponent(id)}/start`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+          });
+          toast('已发起启动，等 1 分钟左右再点「远控」', 'ok');
+          await refresh();
+        }
+      } else {
+        toast(result.error || '取不到连接地址', 'err');
+      }
+      return;
+    }
+
+    // 一次性地址，必须马上开；刷新页面就得重新申请。
+    window.open(result.url, '_blank', 'noopener');
+    toast(`${account?.label || account?.username || ''} 已打开远控`, 'ok');
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
 }
 
 // ── 事件绑定 ──────────────────────────────────────────────────
 
 function bind() {
-  // 令牌门
+  // 登录门：密码登录
   $('#gateGo').addEventListener('click', async () => {
-    const token = $('#gateToken').value.trim();
-    if (!token) {
-      $('#gateErr').textContent = '请输入令牌';
+    const password = $('#gateToken').value;
+    if (!password) {
+      $('#gateErr').textContent = '请输入密码';
       return;
     }
-    const ok = await enter(token);
-    if (ok) $('#gateErr').textContent = '';
+    const button = $('#gateGo');
+    button.disabled = true;
+    button.textContent = '登录中…';
+    try {
+      const token = await loginWithPassword(password);
+      $('#gateErr').textContent = '';
+      $('#gateToken').value = '';
+      await enter(token);
+    } catch (err) {
+      $('#gateErr').textContent = err.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = '进入';
+    }
   });
   $('#gateToken').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') $('#gateGo').click();
@@ -929,6 +1360,16 @@ function bind() {
   $('#btnAdd').addEventListener('click', modalAdd);
   $('#btnImport').addEventListener('click', modalImport);
   $('#btnExport').addEventListener('click', modalExport);
+  $('#btnPassword').addEventListener('click', modalChangePassword);
+  $('#btnLogout').addEventListener('click', async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // 退出失败也照样清本地凭证。
+    }
+    localStorage.removeItem('teleagent.token');
+    location.reload();
+  });
 
   $('#btnStartAll').addEventListener('click', async () => {
     try {
@@ -979,28 +1420,32 @@ function bind() {
 async function boot() {
   bind();
 
-  // 支持 ?token=xxx 直接进入（方便书签/脚本）。
-  const fromUrl = new URLSearchParams(location.search).get('token');
-  const saved = fromUrl || localStorage.getItem('teleagent.token');
-
-  if (saved) {
-    const ok = await enter(saved);
-    if (ok) {
-      // 把 token 从地址栏抹掉，避免留在浏览器历史里。
-      if (fromUrl) history.replaceState(null, '', location.pathname);
-      return;
-    }
+  // 先问服务端：鉴权怎么配的、是不是还在默认密码。
+  let authStatus = { authRequired: true, mustChange: false };
+  try {
+    const response = await fetch('/api/auth/status');
+    authStatus = await response.json();
+  } catch {
+    // 取不到就按需要登录处理。
   }
 
-  // 没 token 但服务端也没设 token（本机模式）——直接进。
-  try {
-    const info = await fetch('/api/info').then((r) => r.json());
-    if (info?.ok && info.requiresToken === false) {
-      await enter('');
-      return;
-    }
-  } catch {
-    // 忽略，留在令牌门。
+  // 已经登录过（本地存了会话凭证）就直接进。
+  const saved = localStorage.getItem('teleagent.token');
+  if (saved) {
+    const ok = await enter(saved);
+    if (ok) return;
+    localStorage.removeItem('teleagent.token');
+  }
+
+  // 没启用鉴权（仅本机 + 无密码）——直接进。
+  if (authStatus.authRequired === false) {
+    const ok = await enter('');
+    if (ok) return;
+  }
+
+  // 首次使用提示默认密码。
+  if (authStatus.mustChange) {
+    $('#gateHint').textContent = '首次使用，默认密码是 admin，登录后请立即修改。';
   }
 
   $('#gateToken').focus();

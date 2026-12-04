@@ -97,7 +97,7 @@ jobs:
       - name: 打包全部平台
         run: |
           set -e
-          for spec in "linux x64" "linux arm64" "win32 x64" "win32 arm64" "darwin x64" "darwin arm64"; do
+          for spec in "linux x64" "linux arm64" "win32 x64" "win32 arm64" "win32 ia32" "darwin x64" "darwin arm64"; do
             set -- $spec
             echo "::group::打包 $1/$2"
             node scripts/bundle.mjs --platform "$1" --arch "$2" --node "${{ env.NODE_RUNTIME }}"
@@ -113,7 +113,7 @@ jobs:
 
           echo
           echo "=== 逐个校验：必须有 runtime/node ==="
-          for t in linux-x64 linux-arm64 win32-x64 win32-arm64 darwin-x64 darwin-arm64; do
+          for t in linux-x64 linux-arm64 win32-x64 win32-arm64 win32-ia32 darwin-x64 darwin-arm64; do
             tgz="dist/teleagent-helper-$V-$t.tar.gz"
             zip="dist/teleagent-helper-$V-$t.zip"
             if [ -f "$tgz" ]; then
@@ -188,6 +188,7 @@ jobs:
             | 平台 | 文件 |
             |---|---|
             | Windows x64 | `teleagent-helper-*-win32-x64.zip` |
+            | Windows 32 位 (x86) | `teleagent-helper-*-win32-ia32.zip` |
             | Windows ARM64 | `teleagent-helper-*-win32-arm64.zip` |
             | Linux x64 | `teleagent-helper-*-linux-x64.tar.gz` |
             | Linux ARM64 | `teleagent-helper-*-linux-arm64.tar.gz` |

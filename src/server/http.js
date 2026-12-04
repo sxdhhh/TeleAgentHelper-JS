@@ -229,21 +229,39 @@ export function serveStatic(req, res, pathname) {
  * @param {string} [options.token] 访问令牌；空表示不校验（仅限本地）
  * @param {(level: string, message: string, extra?: object) => void} [options.log]
  */
-export function createHttpServer({ handler, token = '', log = () => {} }) {
+export function createHttpServer({ handler, auth = null, token = '', log = () => {} }) {
   const hub = new EventHub();
+
+  /** 判断这次请求是否已通过鉴权。 */
+  const authorize = (req, url) => {
+    // 显式给了 --token 时，脚本通道继续用 token（自动化要稳定凭据）。
+    if (token && tokenEquals(extractToken(req, url), token)) return { ok: true, via: 'token' };
+    // 面板通道：会话 token。
+    if (auth) {
+      const provided = extractToken(req, url);
+      if (auth.check(provided)) return { ok: true, via: 'session' };
+    }
+    // 没配任何鉴权（仅本机模式）。
+    if (!token && !auth) return { ok: true, via: 'none' };
+    return { ok: false };
+  };
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
-    // 面板与静态资源不需要 token（里面没有敏感数据，数据全走带 token 的 API）。
+    // 面板与静态资源不需要鉴权（里面没有敏感数据，数据全走 API）。
     // 但 API 与 SSE 必须校验。
     const isApi = url.pathname.startsWith('/api/');
     const isEvents = url.pathname === '/events';
+    // 登录接口本身不能要求已登录，否则没法登录。
+    const isPublicApi =
+      url.pathname === '/api/auth/login' ||
+      url.pathname === '/api/auth/status' ||
+      url.pathname === '/api/info';
 
-    if ((isApi || isEvents) && token) {
-      const provided = extractToken(req, url);
-      if (!tokenEquals(provided, token)) {
-        sendError(res, 401, 'token 不正确');
+    if ((isApi || isEvents) && !isPublicApi) {
+      if (!authorize(req, url).ok) {
+        sendError(res, 401, '未登录或登录已过期');
         return;
       }
     }

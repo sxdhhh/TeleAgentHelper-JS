@@ -1,0 +1,38 @@
+# 行尾策略
+#
+# 这一条不是洁癖，是踩过的坑：
+#   - start.bat 用 LF 行尾时，cmd 的 goto/label 解析会出错，双击窗口一闪就退
+#   - start.sh 用 CRLF 行尾时，shebang 后面多一个 \r，报 "bad interpreter"
+#
+# 关键点 1：`eol=crlf` 只控制**检出**方向，git 仍会认为是文本并可能在
+# `git add` 时把工作区的 CRLF 归一化成 LF 存进仓库（表现为
+# "CRLF will be replaced by LF the next time Git touches it"）。
+# 对 .bat 这是错的 —— 仓库里也必须是 CRLF。
+# 所以用 `-text` 彻底关掉转换，文件按原样逐字节存取。
+#
+# 关键点 2：git 的规则是**后面的覆盖前面的**（同一属性）。
+# 所以"默认规则"必须写在最上面，特例写在下面，否则特例会被通配符吃掉。
+# 这个坑当时真的踩了：`* text=auto eol=lf` 写在 `*.bat -text` 后面，
+# 导致 check-attr 显示 start.bat 的 text 仍是 auto。
+
+# 默认：按文本处理，检出用 LF（CI 跑在 Linux）
+*               text=auto eol=lf
+
+# Windows 批处理：完全不做行尾转换，原样存储（必须是 CRLF）
+*.bat           -text
+*.cmd           -text
+
+# Shell 脚本必须是 LF（统一到 lf，避免 Windows 上检出成 CRLF）
+*.sh            text eol=lf
+*.bash          text eol=lf
+
+# 二进制：不要做任何行尾转换，也不要尝试 diff
+*.png           binary
+*.jpg           binary
+*.jpeg          binary
+*.gif           binary
+*.ico           binary
+*.zip           binary
+*.tar.gz        binary
+*.tar.xz        binary
+*.7z            binary

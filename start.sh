@@ -113,24 +113,15 @@ ARGS=(--port "$PORT")
 
 case "$MODE" in
   lan|remote)
-    if [ -z "${TELEAGENT_TOKEN:-}" ]; then
-      info ""
-      info "  正在生成访问令牌…"
-      TOKEN=$("$NODE_BIN" -e "console.log(require('crypto').randomBytes(24).toString('base64url'))")
-      info ""
-      printf '%s\n' "${C_BOLD}  ┌────────────────────────────────────────────────┐${C_RESET}"
-      printf '%s\n' "${C_BOLD}  │  访问令牌（打开面板时需要输入）                │${C_RESET}"
-      printf '%s\n' "${C_BOLD}  └────────────────────────────────────────────────┘${C_RESET}"
-      info ""
-      printf '  %s%s%s\n' "$C_BOLD$C_GREEN" "$TOKEN" "$C_RESET"
-      info ""
-      info "  ${C_DIM}下次想复用同一个令牌：export TELEAGENT_TOKEN=$TOKEN${C_RESET}"
-      info ""
-    else
-      TOKEN="$TELEAGENT_TOKEN"
-      info "  使用环境变量 TELEAGENT_TOKEN"
+    # 面板始终用密码登录（默认 admin，进去后可改），所以这里不再生成
+    # 随机令牌。`--token` 仍然保留，供脚本/自动化使用；只有用户显式设了
+    # TELEAGENT_TOKEN 才传给服务端。
+    info "  模式: 局域网访问（面板需要密码登录）"
+    ARGS+=(--host 0.0.0.0)
+    if [ -n "${TELEAGENT_TOKEN:-}" ]; then
+      info "  脚本令牌: 使用环境变量 TELEAGENT_TOKEN"
+      ARGS+=(--token "$TELEAGENT_TOKEN")
     fi
-    ARGS+=(--host 0.0.0.0 --token "$TOKEN")
     ;;
   local)
     info "  模式: 仅本机访问"
