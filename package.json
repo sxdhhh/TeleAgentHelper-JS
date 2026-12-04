@@ -1,6 +1,6 @@
 {
   "name": "teleagent-helper",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "TeleAgent 云电脑助手（Node.js 版）：多账号保活、每日签到、登录态自动续期，服务模式运行，零运行时依赖",
   "type": "module",
   "bin": {
