@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 跨平台跑测试：路径、权限、shell 差异都靠这一步兜住
+  test:
+    name: test (${{ matrix.os }} / node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 语法检查（全量）
+        shell: bash
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            if ! node --check "$f"; then
+              echo "::error file=$f::语法错误"
+              fail=1
+            fi
+          done < <(find src test tools -type f \( -name '*.js' -o -name '*.mjs' \))
+          exit $fail
+
+      - name: 确认零运行时依赖
+        shell: bash
+        run: |
+          node -e "
+          const p = require('./package.json');
+          const deps = Object.keys(p.dependencies || {});
+          if (deps.length) {
+            console.error('存在运行时依赖:', deps.join(', '));
+            process.exit(1);
+          }
+          console.log('零运行时依赖 OK');
+          "
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 存储层冒烟
+        run: npm run smoke
+
+  # 打包：把仓库打成 tar.gz / zip，附在 release 上
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 版本号
+        id: ver
+        run: |
+          V=$(node -p "require('./package.json').version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "打包版本 $V"
+
+      - name: 打 tar.gz
+        run: |
+          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
+          mkdir -p "dist/$NAME"
+          # 只带运行需要的东西：源码、脚本、文档
+          cp -r src "dist/$NAME/"
+          cp -r docs "dist/$NAME/" 2>/dev/null || true
+          cp -r tools "dist/$NAME/" 2>/dev/null || true
+          cp package.json README.md LICENSE start.sh start.bat "dist/$NAME/"
+          chmod +x "dist/$NAME/start.sh"
+          cd dist && tar czf "$NAME.tar.gz" "$NAME"
+
+      - name: 打 zip（Windows 用户友好）
+        run: |
+          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
+          cd dist && zip -r "$NAME.zip" "$NAME"
+
+      - name: 校验包内容
+        run: |
+          NAME="teleagent-helper-${{ steps.ver.outputs.version }}"
+          echo '=== tar.gz 内容 ==='
+          tar tzf "dist/$NAME.tar.gz" | head -20
+          echo
+          echo '=== 大小 ==='
+          ls -lh dist/*.tar.gz dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          retention-days: 30
+
+  # 只有打 tag 才发 release
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-packages
+          path: dist
+
+      - name: 列出产物
+        run: ls -lh dist/
+
+      - name: 发 release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+          generate_release_notes: true
+          body: |
+            ## 安装
+
+            需要 Node.js ≥ 20，零运行时依赖。
+
+            ```bash
+            tar xzf teleagent-helper-*.tar.gz
+            cd teleagent-helper-*
+            ./start.sh          # 本机，打开 http://127.0.0.1:8799/
+            ./start.sh lan      # 局域网，自动生成访问令牌
+            ```
+
+            Windows 解压后运行 `start.bat`。
+
+            ## 主要能力
+
+            - 三种登录：账号密码（自动过滑块）/ 短信验证码（自动过 189 图形验证码）/ 导入会话
+            - 号池：多账号独立循环，一个号失效不拖累其它
+            - 每日签到：领取后回查活动状态二次确认，不认「接口返回成功」
+            - 登录态续期：进入剩余 48 小时自动续，也支持面板手动续期
+            - 面板显示剩余天数、到期时间、续期次数
+            - 账号导入导出（meta 可分享 / full 含会话）
+
+            详细协议说明见 README。

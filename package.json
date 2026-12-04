@@ -1,0 +1,55 @@
+{
+  "name": "teleagent-helper",
+  "version": "1.0.0",
+  "description": "TeleAgent 云电脑助手（Node.js 版）：多账号保活、每日签到、登录态自动续期，服务模式运行，零运行时依赖",
+  "type": "module",
+  "bin": {
+    "teleagent": "./src/cli/main.js",
+    "teleagent-server": "./src/server/main.js"
+  },
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./teleagent": "./src/teleagent/index.js",
+    "./server": "./src/server/main.js",
+    "./pool": "./src/pool/manager.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./src/server/main.js",
+    "serve": "node ./src/server/main.js",
+    "cli": "node ./src/cli/main.js",
+    "test": "node --test 'test/*.test.js'",
+    "smoke": "node test/storage-smoke.mjs",
+    "check": "node --check src/server/main.js && node --check src/index.js"
+  },
+  "keywords": [
+    "teleagent",
+    "teleai",
+    "cloud-pc",
+    "keepalive",
+    "checkin"
+  ],
+  "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sxdhhh/TeleAgentHelper-JS.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sxdhhh/TeleAgentHelper-JS/issues"
+  },
+  "homepage": "https://github.com/sxdhhh/TeleAgentHelper-JS#readme",
+  "files": [
+    "src/",
+    "docs/",
+    "tools/",
+    "start.sh",
+    "start.bat",
+    "README.md",
+    "LICENSE"
+  ]
+}

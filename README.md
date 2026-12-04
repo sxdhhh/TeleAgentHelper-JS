@@ -1,0 +1,393 @@
+# TeleAgentHelper（Node.js 版）
+
+> TeleAgent 云电脑助手：多账号保活、每日签到、登录态自动续期。
+> 服务模式运行，浏览器远程管理，零运行时依赖。
+
+从 [analysis1462/TeleAgentHelper](https://github.com/analysis1462/TeleAgentHelper)（Go 版）移植。
+原版是 Windows 桌面程序（walk 原生 GUI + DPAPI + 内嵌浏览器登录）；这个版本改成
+**全平台统一的服务模式**：机器一直开着、程序一直跑，用浏览器在手机或别的电脑上管理。
+
+---
+
+## 为什么做成服务
+
+保活的本质是「机器一直开着、程序一直跑」。本地 exe 一关窗口就断，而绝大多数时间
+人不在电脑前。服务模式还顺带解决了三个实际问题：
+
+- **远程看状态**：手机上打开面板就能看每个号的心跳、积分、剩余天数
+- **多账号**：号池，每账号独立循环，互不拖累
+- **掉线可恢复**：session 丢了能用保存的密码自动重登
+
+---
+
+## 环境
+
+- Node.js **≥ 20**（用到原生 `fetch`、`node:test`、`parseArgs`）
+- 运行时依赖：**零**（`dependencies` 为空对象）
+
+---
+
+## 快速开始
+
+```bash
+# 本机服务（只听 127.0.0.1）
+./start.sh
+
+# 局域网（自动生成访问令牌）
+./start.sh lan
+
+# 停止 / 查看状态
+./start.sh stop
+./start.sh status
+```
+
+Windows 用 `start.bat`，参数同构。
+
+打开 <http://127.0.0.1:8799/> 就是管理面板。
+
+直接跑服务：
+
+```bash
+node src/server/main.js \
+  --port 8799 \
+  --host 0.0.0.0 --token <至少16字符> \
+  --concurrency 4 \
+  --heartbeat 30 \
+  --passphrase <凭据加密口令>
+```
+
+### 安全模型（硬校验，不可跳过）
+
+非回环地址**必须**提供 `--token` 且长度 ≥16，否则拒绝启动。令牌比较用
+`timingSafeEqual`。API 与 SSE 都鉴权（SSE 走 `?token=`，因为 `EventSource`
+不能设自定义头）。面板 HTML 与静态资源不鉴权，因为它们不含敏感数据。
+
+---
+
+## 三种登录方式
+
+| 方式 | 适用 | 说明 |
+|---|---|---|
+| **账号密码** | 首选 | 全自动过滑块，约 2 秒完成，拿到 `operationToken` |
+| **短信验证码** | 手机在身边 | 走天翼账号 189 登录框，自动过图形验证码 |
+| **导入会话** | 已有别的机器登录过 | 从导出文件恢复 session |
+
+### 账号密码登录
+
+```bash
+node tools/login-password.mjs <账号> <密码>
+```
+
+### 短信验证码登录（两步走）
+
+发码与提交之间有「人读短信」的间隔，所以拆成两条命令，中间用磁盘会话衔接：
+
+```bash
+node tools/login-sms.mjs send <手机号>     # 发码，会话落盘
+node tools/login-sms.mjs verify <验证码>    # 提交换票（可换进程/换时间）
+```
+
+会话文件默认 `/tmp/sms-session.json`，权限 0600，含本轮登录参数与 cookie，**不含密码**，
+成功后自动删除。
+
+---
+
+## 号池与面板
+
+面板支持：
+
+- 添加 / 删除 / 启用 / 停用账号
+- 每个账号独立卡片：状态、云电脑运行情况、积分、今日签到、**剩余天数**、到期时间
+- 单账号操作：登录、签到、保活、**续期**、导出、删除
+- 日志区丝滑滚动（贴底自动跟随、上滑脱随、回到底部再介入）
+- 账号导入 / 导出（meta 与 full 两种模式）
+
+### 账号导入导出
+
+| 模式 | 内含 | 用途 |
+|---|---|---|
+| `meta`（默认） | 账号名、标签、启用状态 | 可安全分享 |
+| `full` | 额外含 token 与 cookie | **拿到文件即等于拿到账号**，仅限本人迁移 |
+
+导入按 `username` 合并，支持 `merge` / `replace`。密码不参与导出
+（口令不落盘，导出密文无意义）。
+
+---
+
+## 登录态续期（token refresh）
+
+服务端给两种票：登录发的是长票、续期接口发的是 **7 天短票**，两者共享同一个
+`abs`（绝对上限，实测签发后 90 天）。
+
+所以续期逻辑有一条硬约束：**续期绝不能缩短有效期**。实现上取「旧到期时间」与
+「新 token exp」中较晚的那个，再用 `abs` 封顶。
+
+- 自动续期：进入「剩余 48 小时」窗口触发
+- 手动续期：面板「续期」按钮，不看窗口，点了就发
+- 两种「不致命」情况只记录、继续用旧 token：`40115`（会话被轮换）、续期接口临时不可用
+
+### 续期三态
+
+| 返回 | 含义 | 应对 |
+|---|---|---|
+| 成功 | 有新 token 与有效期 | 写回本地，取较晚的到期时间 |
+| `40115` | 会话被轮换，**过期前仍可用** | 继续用，不触发重登（否则招风控） |
+| `40112`–`40116` | 必须重登 | 走登录流程 |
+
+---
+
+## 无人值守
+
+```bash
+# 1) 登录时保存凭据（用口令加密，口令本身不落盘）
+#    面板勾选「保存密码以便自动重登」，或 API 传 savePassword + passphrase
+
+# 2) 启动时把同一口令放进环境变量
+TELEAGENT_PASSPHRASE=<口令> node src/server/main.js
+```
+
+session 丢失时，`startAccount` 会先查 `cred.enc`，有密码就自动重登一次；
+没有才标记「未登录」，并在面板上写明缺的是口令还是密码。
+
+---
+
+## 数据目录
+
+| 平台 | 路径 |
+|---|---|
+| Linux | `~/.local/share/CtyunHelper` |
+| Windows | `%LOCALAPPDATA%\CtyunHelper` |
+| macOS | `~/Library/Application Support/CtyunHelper` |
+
+可用 `TELEAGENT_DATA_DIR` 或 `--data-dir` 覆盖。沿用 `CtyunHelper` 这个名字，
+是为了让原 Go 版用户能直接读到旧会话。
+
+目录权限 0700，文件 0600。号池总表 `accounts.json`，各账号
+`accounts/<id>/session.json` 与 `cred.enc`。
+
+---
+
+## 快捷工具
+
+```bash
+node tools/run-real.mjs <账号> <密码>            # 只读：登录 / 实例 / 心跳
+node tools/run-real.mjs <账号> <密码> --signin   # 真的签到
+node tools/login-sms.mjs send|verify             # 短信两步走
+node tools/send-sms.mjs <手机号>                 # 只发码，打印会话参数
+node tools/grab-captcha.mjs                      # 把 189 验证码原件存到 /tmp/cap
+node tools/e2e-sms.mjs <手机号>                  # 交互式：发码→输入→换票
+```
+
+---
+
+## API
+
+| 端点 | 说明 |
+|---|---|
+| `GET /api/info` | 服务信息 |
+| `GET/POST /api/accounts` | 列表 / 新增 |
+| `PATCH/DELETE /api/accounts/:id` | 改标签或启用状态 / 删除 |
+| `POST /api/accounts/:id/login` | 账号密码登录 |
+| `POST /api/accounts/:id/sms/send` | 发短信验证码 |
+| `POST /api/accounts/:id/sms/verify` | 提交验证码 |
+| `GET /api/accounts/:id/sms/pending` | 是否有待验证的短信登录 |
+| `POST /api/accounts/:id/signin` | 立即签到 |
+| `POST /api/accounts/:id/keepalive` | 立即保活 |
+| `POST /api/accounts/:id/refresh` | 立即续期 |
+| `POST /api/accounts/:id/credential` | 保存凭据 |
+| `DELETE /api/accounts/:id/credential` | 删除凭据 |
+| `DELETE /api/accounts/:id/session` | 删除会话 |
+| `GET /api/accounts/:id/status` | 实时状态（含积分、实例） |
+| `GET /api/accounts/:id/export` | 导出单个 |
+| `GET /api/accounts/export?full=0\|1` | 批量导出 |
+| `POST /api/accounts/import` | 导入 |
+| `POST /api/pool/start` / `stop` | 启停号池 |
+| `GET /api/logs?lines=N` | 日志 |
+| `GET /events?token=` | SSE 实时推送 |
+
+---
+
+## 协议要点（改代码前必读）
+
+### 主站账号密码登录
+
+```
+1. GET  {origin}/superCowork/sapi/cowork/auth?source=3   → 取 client_id / redirect_uri
+2. POST {login}/upms/public/captcha/get                  → 拿滑块图（注意是 POST）
+3. GET  {login}/upms/public/auth/getRsaPublicKey         → 拿 RSA 公钥
+4. 生成 16 字节 AES key + 12 字节 IV
+   AES-128-GCM 加密【密码原文】，AAD = loginName=..&keyId=..&timestamp=..&requestId=..&clientId=..
+5. RSA-OAEP(SHA-256) 包裹 key||iv
+6. POST {login}/upms/public/auth/accountNameLogin
+7. 跟随 redirectUri 回调，从 cookie 里取 token
+```
+
+**两个必须踩对的细节**（错一个就返回 `10980039`，看起来像密码错误）：
+
+1. 密码**不要 `JSON.stringify`**。网页端对原文加密；加引号后服务端解出 `"密码"`，比对必败。
+2. AAD 的**字段顺序与名字**不能改。
+
+### 跟随回调要手动逐跳
+
+登录响应给的 `redirectUri` 会 302 到 `www.teleai.com.cn` 再 302 回来。
+`fetch` 在 `redirect: 'follow'` 跨域跟随时**会丢弃 Cookie**，于是真正的回调拿不到
+`operToken`，转而发起新一轮授权挑战，最后什么 token 都写不进来。
+
+必须用 `redirect: 'manual'` 手动逐跳，每一跳都用当前 cookie jar 重组请求头。
+实测对照：
+
+| 跟随方式 | jar 里的 cookie | 业务接口 |
+|---|---|---|
+| `follow` | `operToken`, `acw_tc` | ✗ 401 `UserInfo JWT 解析失败` |
+| `manual` | 上面 + **`operationToken`**, **`user_token`** | ✓ 正常 |
+
+### `operToken` ≠ `operationToken`
+
+`operToken` 是天翼账号授权 token（`tokenType: "auth_token_ty"`），拿去调业务接口会 401。
+真正的业务 token 是 `operationToken`（622 字符）。取 token 时前者必须排在后者之后。
+
+### 滑块验证码
+
+上游只校验**横坐标**，`pointJson` 恒为 `{"x":N,"y":5}`，没有轨迹数组。
+所以不需要伪造拖动轨迹，直接像素模板匹配：
+
+- 遍历所有 offset，算滑块不透明像素与背景的 RGB 差异均值，取最小
+- y 每 2 行采样一次（与原版一致，改采样密度可能让本来能过的题变错）
+- 票据 = `AES-ECB(secretKey, token + "---" + pointJson)`
+
+### 短信登录（天翼账号 189）
+
+与主站的关键差异：**RSA PKCS#1 v1.5 + hex**（不是 OAEP + base64），hex 需左补零到
+**256 字符**（RSA-1024）。九步：
+
+```
+授权跳转 → 签发 189 地址 → 跟到登录框取 appId/lt/reqId → appConf
+→ encryptConf 取 pubKey/pre → smsNeedcaptcha 判断是否免图形验证码
+→ sendSmsCode → loginSubmit → 三接口换票 → 最终回调
+```
+
+#### `appConf` 必须带 `lt` 请求头
+
+否则返回 `22001 非正确来源`。实测对照（同一次登录，只改这一个变量）：
+
+| 请求头 | 结果 |
+|---|---|
+| Referer + `lt` | ✓ `result=0` |
+| 只 Referer | ✗ `22001` |
+| 只 `lt` | ✓ `result=0` |
+| 都不带 | ✗ `22001` |
+
+#### 手机号加密要带 `pre` 前缀
+
+`encryptConf` 返回的 `pre` 通常是 `{NRP}`，加密结果必须是 `pre + hex`。
+漏掉前缀会返回 `20107 手机号码格式不对`。
+
+#### 图形验证码：密钥必须是 16 个 ASCII 字符
+
+189 的验证码接口用自有加密信封（`pb` / `cp`）：
+
+```js
+keyStr = uuid(16)              // 16 个 a-z0-9 字符
+n      = base64(UTF8(keyStr))  // 交给 RSA 加密的就是这个字符串
+key    = base64Decode(n)       // AES 密钥 = 那 16 个 ASCII 字符
+pb     = AES-128-CBC(明文, key, iv=key).hex 大写
+```
+
+用 16 个随机**字节**当密钥会返回 `59999 系统异常`。这条错了极难自查。
+
+#### 交卷回包是 hex，不是 base64
+
+`check.do` 成功返回的 `data` 是 hex（416 字符 → 208 字节）。按 base64 解会得到
+312 字节、长度不是 16 的倍数，OpenSSL 报 `wrong final block length`。
+
+#### 图形验证码票据是一次性的
+
+发码时用过的那份 `captchaToken` / `validateCode`，带到 `loginSubmit.do` 会返回
+`-20010 图形验证码错误`。**提交前必须重新取图交卷拿新的。**
+
+#### `toUrl` 在响应顶层
+
+`loginSubmit.do` 成功响应把 `toUrl` 放在**顶层**，不在 `data` 里。
+
+### 续期接口发短票
+
+登录发 29 天长票、续期发 7 天短票，`abs` 都是 90 天。详见上文「登录态续期」。
+
+### 签到判定
+
+领取接口返回成功**不代表到账**。硬证据只有一条：回查活动列表，
+`action_status == "completed"`。查不到就报 `SIGNIN_UNCONFIRMED`。
+
+---
+
+## 开发
+
+```bash
+node --test 'test/*.test.js'    # 76 个单元测试
+node test/storage-smoke.mjs     # 存储层冒烟（写真实临时文件）
+```
+
+测试覆盖的关键点：AES-GCM 的 AAD 参与校验、AES-ECB 填充、RSA PKCS1v15 与 OAEP 的区别、
+PNG 解码、JPEG 解码（baseline + IDCT）、189 验证码缺口匹配、滑块定位、JWT 解析与 `abs`、
+cookie 覆盖语义、脱敏正则、会话序列化、续期不倒退。
+
+### JPEG 解码器
+
+189 验证码底图是 JPEG。项目坚持零依赖，所以 `src/teleagent/jpeg.js` 是自己写的
+baseline JPEG 解码器（SOF0/SOF1、任意整数采样因子、带/不带重启标记）。
+与 PIL 逐字节比对：平均差 0.68、最大差 26、99.67% 的字节差 ≤8。
+
+---
+
+## 目录结构
+
+```
+src/
+  teleagent/
+    client.js      HTTP 客户端（请求头对齐、cookie jar、信封解析）
+    session.js     token 解析（含 abs）、cookie 管理、过期判断
+    login.js       账号密码登录（RSA-OAEP + AES-GCM 握手 + 手动逐跳回调）
+    smslogin.js    短信登录（189 九步 + 会话序列化）
+    captcha.js     主站滑块求解
+    captcha189.js  189 图形验证码求解（加密信封 + 缺口匹配 + 轨迹）
+    png.js         极简 PNG 解码（zlib + 手写滤波）
+    jpeg.js        baseline JPEG 解码（含 IDCT）
+    keeper.js      保活循环（状态缓存 + 冷却 + 指数退避）
+    signin.js      每日签到（含二次确认）
+    refresh.js     登录态续期（到期时间不倒退 + abs 封顶）
+    errors.js      常量与错误类型
+  pool/
+    store.js       号池持久化
+    manager.js     多账号调度（每账号独立循环 + 信号量限并发）
+    transfer.js    导入导出
+  server/
+    http.js        零依赖 HTTP 服务端
+    routes.js      REST API
+    main.js        入口（参数校验 + 优雅关闭）
+    web/           面板（原生 ES 模块，无构建步骤）
+  storage/         会话与凭据落盘（跨平台路径 + 权限）
+  logging/         日志与脱敏
+  cli/main.js      命令行
+test/              单元测试与冒烟测试
+tools/             诊断与验证脚本
+```
+
+---
+
+## 已知限制
+
+- 只保活账号下第一个实例。
+- 短信路径受天翼账号每日发码次数限制（超限返回 `51129`），排查期容易打满。
+- 纯 HTTP 换票在部分情况下仍需浏览器：`/transfer` 是单页应用，`x-token` 由页面脚本写入。
+- 协议常量来自对前端的逆向，上游升级后可能需要同步（`errors.js` 集中管理）。
+- 密码错误会累计服务端 `errCount`，连续错误触发风控，别反复试。
+- 滑块求解是像素匹配，遇到极端图（低对比度）可能失败，会自动换图重试。
+- 不开系统代理时不走代理（Node `fetch` 默认不读 `HTTP_PROXY`）。
+
+---
+
+## 许可与来源
+
+- 新增的 Node.js 实现与文档：MIT
+- 原 [uvwt/CtyunHelper](https://github.com/uvwt/CtyunHelper) 相关代码权利归其原作者
+- 本项目为非官方辅助工具，与 TeleAgent、中国电信无隶属、授权或背书关系

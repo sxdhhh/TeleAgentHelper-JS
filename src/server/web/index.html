@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TeleAgent 号池</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
+  --fg:#e6e8ec; --dim:#8b93a3; --accent:#4c8dff; --ok:#35c26a;
+  --warn:#e0a83a; --err:#e5534b; --radius:10px;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",
+       "Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+button,input,select{font:inherit;color:inherit}
+button{
+  background:var(--panel2);border:1px solid var(--line);color:var(--fg);
+  padding:7px 13px;border-radius:8px;cursor:pointer;transition:.15s;
+}
+button:hover:not(:disabled){background:#262b36;border-color:#3a4152}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover:not(:disabled){background:#3d7ae8}
+button.danger{color:var(--err);border-color:#4a2727}
+button.danger:hover:not(:disabled){background:#2a1a1a}
+input{
+  background:#11141a;border:1px solid var(--line);border-radius:8px;
+  padding:8px 11px;width:100%;
+}
+input:focus{outline:none;border-color:var(--accent)}
+.hidden{display:none!important}
+
+/* ── 登录门 ── */
+#gate{
+  position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+  background:var(--bg);z-index:50;
+}
+#gate .box{
+  background:var(--panel);border:1px solid var(--line);border-radius:14px;
+  padding:30px;width:min(380px,92vw);
+}
+#gate h1{margin:0 0 6px;font-size:19px}
+#gate p{margin:0 0 18px;color:var(--dim);font-size:13px}
+#gate .row{display:flex;gap:9px;margin-top:12px}
+
+/* ── 顶栏 ── */
+header{
+  display:flex;align-items:center;gap:14px;padding:13px 20px;
+  background:var(--panel);border-bottom:1px solid var(--line);
+  position:sticky;top:0;z-index:20;flex-wrap:wrap;
+}
+header h1{margin:0;font-size:16px;font-weight:600}
+.badge{
+  font-size:12px;padding:2px 9px;border-radius:20px;
+  background:var(--panel2);color:var(--dim);border:1px solid var(--line);
+}
+.badge.on{color:var(--ok);border-color:#264d36;background:#16251c}
+.spacer{flex:1}
+
+/* ── 主体 ── */
+main{padding:20px;max-width:1280px;margin:0 auto}
+.toolbar{display:flex;gap:9px;margin-bottom:16px;flex-wrap:wrap;align-items:center}
+.toolbar .grow{flex:1;min-width:150px}
+
+/* ── 账号卡 ── */
+.grid{display:grid;gap:13px;grid-template-columns:repeat(auto-fill,minmax(330px,1fr))}
+.card{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:15px;display:flex;flex-direction:column;gap:11px;
+}
+.card.off{opacity:.55}
+.card .top{display:flex;align-items:flex-start;gap:10px}
+.card .name{font-weight:600;font-size:15px;word-break:break-all}
+.card .sub{color:var(--dim);font-size:12px;margin-top:2px;word-break:break-all}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;margin-top:6px}
+.dot.running{background:var(--ok);box-shadow:0 0 7px var(--ok)}
+.dot.expired{background:var(--warn)}
+.dot.error{background:var(--err)}
+.dot.idle{background:#4a5163}
+
+.meta{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;font-size:12.5px}
+.meta dt{color:var(--dim)}
+.meta dd{margin:0;word-break:break-all}
+.meta dd.bad{color:var(--err)}
+.meta dd.warn{color:var(--warn)}
+.meta dd.ok{color:var(--ok)}
+
+.actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:2px}
+.actions button{padding:5px 10px;font-size:12.5px}
+
+/* ── 模态 ── */
+#modal{
+  position:fixed;inset:0;background:#0009;display:flex;
+  align-items:center;justify-content:center;z-index:40;padding:18px;
+}
+#modal .box{
+  background:var(--panel);border:1px solid var(--line);border-radius:14px;
+  padding:24px;width:min(560px,94vw);max-height:90vh;overflow:auto;
+}
+#modal h2{margin:0 0 4px;font-size:17px}
+#modal .hint{color:var(--dim);font-size:12.5px;margin:0 0 16px}
+.field{margin-bottom:13px}
+.field label{display:block;font-size:12.5px;color:var(--dim);margin-bottom:5px}
+.field .help{font-size:12px;color:var(--dim);margin-top:5px}
+.check{display:flex;align-items:center;gap:8px;font-size:13px}
+.check input{width:auto}
+.modal-actions{display:flex;gap:9px;justify-content:flex-end;margin-top:18px}
+
+/* ── 登录方式切换 ── */
+.tabs{
+  display:flex;gap:4px;margin-bottom:16px;padding:3px;
+  background:#11141a;border:1px solid var(--line);border-radius:9px;
+}
+.tabs .tab{
+  flex:1;background:transparent;border:none;padding:8px 12px;
+  border-radius:6px;color:var(--dim);font-size:13px;
+}
+.tabs .tab:hover:not(.active){background:#1a1e26;color:var(--fg)}
+.tabs .tab.active{
+  background:var(--panel2);color:var(--fg);
+  box-shadow:0 1px 3px #0006;
+}
+
+/* ── 日志 ── */
+#logs{
+  margin-top:24px;background:#0b0d11;border:1px solid var(--line);
+  border-radius:var(--radius);padding:12px;height:220px;overflow:auto;
+  font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  white-space:pre-wrap;word-break:break-all;color:#9aa4b5;
+}
+#logs .e{color:var(--err)}
+#logs .w{color:var(--warn)}
+
+#toast{
+  position:fixed;bottom:22px;left:50%;transform:translateX(-50%);
+  background:var(--panel2);border:1px solid var(--line);border-radius:9px;
+  padding:11px 19px;z-index:60;box-shadow:0 6px 24px #0007;max-width:90vw;
+  font-size:13px;
+}
+#toast.err{border-color:#5a2a2a;color:#ffb4b0}
+#toast.ok{border-color:#26543a;color:#a5f0c2}
+
+.empty{text-align:center;color:var(--dim);padding:60px 20px}
+.empty h3{color:var(--fg);margin:0 0 8px;font-weight:600}
+</style>
+</head>
+<body>
+
+<!-- 令牌门 -->
+<div id="gate">
+  <div class="box">
+    <h1>TeleAgent 号池</h1>
+    <p>这个面板管理云电脑账号的保活与签到，需要访问令牌。</p>
+    <input id="gateToken" type="password" placeholder="访问令牌" autocomplete="off">
+    <div class="row">
+      <button class="primary" id="gateGo" style="flex:1">进入</button>
+    </div>
+    <p id="gateErr" style="color:var(--err);margin:12px 0 0;min-height:18px"></p>
+  </div>
+</div>
+
+<header class="hidden" id="bar">
+  <h1>TeleAgent 号池</h1>
+  <span class="badge" id="badgeSvc">连接中…</span>
+  <span class="badge" id="badgeCount">0 个账号</span>
+  <div class="spacer"></div>
+  <button id="btnAdd">+ 添加账号</button>
+  <button id="btnImport">导入</button>
+  <button id="btnExport">导出</button>
+  <button id="btnStartAll">全部开始</button>
+  <button id="btnStopAll">全部停止</button>
+</header>
+
+<main class="hidden" id="main">
+  <div class="toolbar">
+    <input class="grow" id="filter" placeholder="按账号名筛选…">
+  </div>
+  <div class="grid" id="grid"></div>
+  <div class="empty hidden" id="empty">
+    <h3>还没有账号</h3>
+    <p>点右上角「添加账号」开始，或「导入」已有的号池文件。</p>
+  </div>
+  <div id="logs"></div>
+</main>
+
+<!-- 通用模态 -->
+<div id="modal" class="hidden"><div class="box" id="modalBox"></div></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

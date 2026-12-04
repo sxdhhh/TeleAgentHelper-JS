@@ -1,0 +1,233 @@
+#!/usr/bin/env node
+/**
+ * 服务入口：把号池、HTTP、日志串起来。
+ *
+ * ## 为什么默认只听 127.0.0.1
+ *
+ * 这个服务持有账号会话（bearer token）。绑到 0.0.0.0 而不设 token，
+ * 等于把账号送给同网段的任何人。所以：
+ *
+ *   - `--host 127.0.0.1`（默认）→ 不强制 token
+ *   - `--host 0.0.0.0` 或具体 IP → **必须**提供 `--token`，否则拒绝启动
+ *
+ * 这不是可以「加个 --yes 跳过」的限制，是硬校验。
+ */
+
+import { parseArgs } from 'node:util';
+import { networkInterfaces } from 'node:os';
+
+import { createHttpServer } from './http.js';
+import { createRouter } from './routes.js';
+import { PoolManager } from '../pool/manager.js';
+import { loadPool } from '../pool/store.js';
+import { Logger } from '../logging/index.js';
+import { dataDir } from '../storage/index.js';
+
+const VERSION = '2.0.0';
+
+const USAGE = `teleagent-server —— TeleAgent 云电脑助手服务
+
+用法: teleagent-server [选项]
+
+选项:
+  --port <端口>        监听端口（默认 8799）
+  --host <地址>        监听地址（默认 127.0.0.1）
+                       非回环地址必须同时提供 --token
+  --token <令牌>       访问令牌；远程访问必填
+  --concurrency <n>    同时保活的账号数上限（默认 4）
+  --heartbeat <秒>     心跳间隔（默认 30）
+  --passphrase <口令>  读取已保存密码用的口令（也可用 TELEAGENT_PASSPHRASE）
+  --data-dir <目录>    覆盖数据目录
+  --no-autostart       启动时不自动开始保活（只提供 API）
+  --verbose            输出 debug 日志
+  -h, --help           显示本帮助
+
+示例:
+  # 本机使用
+  teleagent-server
+
+  # 局域网 / 远程访问（必须给 token）
+  teleagent-server --host 0.0.0.0 --token 一个足够长的随机串
+
+生成随机 token:
+  node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
+`;
+
+/** 判断地址是否只对本机可见。 */
+export function isLoopbackHost(host) {
+  const value = String(host || '').trim().toLowerCase();
+  return value === '127.0.0.1' || value === 'localhost' || value === '::1';
+}
+
+/** 列出本机的局域网 IPv4，方便打印访问地址。 */
+export function lanAddresses() {
+  const out = [];
+  for (const [name, infos] of Object.entries(networkInterfaces())) {
+    for (const info of infos ?? []) {
+      if (info.family === 'IPv4' && !info.internal) {
+        out.push({ name, address: info.address });
+      }
+    }
+  }
+  return out;
+}
+
+/** 主入口。 */
+export async function startServer(argv = process.argv.slice(2)) {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      port: { type: 'string' },
+      host: { type: 'string' },
+      token: { type: 'string' },
+      concurrency: { type: 'string' },
+      heartbeat: { type: 'string' },
+      passphrase: { type: 'string' },
+      'data-dir': { type: 'string' },
+      'no-autostart': { type: 'boolean', default: false },
+      verbose: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return null;
+  }
+
+  if (values['data-dir']) process.env.TELEAGENT_DATA_DIR = values['data-dir'];
+
+  const port = Number.parseInt(values.port || '8799', 10);
+  if (!Number.isFinite(port) || port < 1 || port > 65535) {
+    throw new Error('--port 必须是 1-65535 之间的整数');
+  }
+
+  const host = values.host || '127.0.0.1';
+  const token = String(values.token || '').trim();
+
+  // 硬校验：非回环地址必须有 token。
+  if (!isLoopbackHost(host) && !token) {
+    throw new Error(
+      '监听非回环地址时必须提供 --token。\n' +
+        '这个服务持有账号登录态，裸暴露等于把账号送人。\n' +
+        '生成一个：node -e "console.log(require(\'crypto\').randomBytes(24).toString(\'base64url\'))"',
+    );
+  }
+  if (token && token.length < 16) {
+    throw new Error('--token 太短（至少 16 个字符），短 token 可以被暴力猜出来');
+  }
+
+  const logger = Logger.default({
+    level: values.verbose ? 'debug' : 'info',
+    // 服务模式默认不往控制台刷日志，避免把启动信息淹掉；面板能看到。
+    console: values.verbose,
+  });
+
+  // 环形缓冲：保留最近 500 行给面板展示。
+  const recent = [];
+  const sink = (line) => {
+    recent.push(line);
+    if (recent.length > 500) recent.shift();
+  };
+
+  const pool = new PoolManager({
+    log: (level, message, extra) => {
+      logger[level]?.(message, extra);
+      sink(
+        `${new Date().toISOString()} ${level.toUpperCase()} ${message}${
+          extra ? ` ${JSON.stringify(extra)}` : ''
+        }`,
+      );
+    },
+    passphrase: values.passphrase,
+    concurrency: Number.parseInt(values.concurrency || '4', 10),
+    heartbeatInterval: values.heartbeat
+      ? Number.parseInt(values.heartbeat, 10) * 1000
+      : undefined,
+  });
+
+  const startedAt = new Date();
+  const router = createRouter({
+    pool,
+    info: () => ({
+      version: VERSION,
+      startedAt: startedAt.toISOString(),
+      uptimeSeconds: Math.round((Date.now() - startedAt.getTime()) / 1000),
+      dataDir: dataDir(),
+      host,
+      port,
+      requiresToken: Boolean(token),
+    }),
+    recentLogs: () => recent.slice(),
+  });
+
+  const { server, hub } = createHttpServer({
+    handler: router,
+    token,
+    log: (level, message, extra) => logger[level]?.(message, extra),
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
+
+  // 启动号池（除非显式关闭）。
+  if (!values['no-autostart']) {
+    const initial = loadPool();
+    const enabled = initial.accounts.filter((a) => a.enabled !== false).length;
+    if (enabled > 0) {
+      logger.info('开始启动号池', { accounts: enabled });
+      pool.startAll().catch((err) => logger.error('号池启动失败', { error: err.message }));
+    } else {
+      logger.info('号池为空，等待在面板中添加账号');
+    }
+  }
+
+  // ── 启动横幅 ────────────────────────────────────────────────
+  const lines = [];
+  lines.push('');
+  lines.push(`  TeleAgent 助手服务 v${VERSION} 已启动`);
+  lines.push('');
+  lines.push(`  本机访问   http://127.0.0.1:${port}/`);
+  if (!isLoopbackHost(host)) {
+    for (const { name, address } of lanAddresses()) {
+      lines.push(`  局域网     http://${address}:${port}/   (${name})`);
+    }
+  }
+  lines.push('');
+  lines.push(`  数据目录   ${dataDir()}`);
+  lines.push(`  访问令牌   ${token ? '已启用' : '未启用（仅本机）'}`);
+  lines.push('');
+  if (token) {
+    lines.push('  首次打开面板需要输入令牌，或在地址后加 ?token=<令牌>');
+    lines.push('');
+  }
+  process.stdout.write(`${lines.join('\n')}\n`);
+
+  // ── 优雅关闭 ────────────────────────────────────────────────
+  const shutdown = (signal) => {
+    process.stdout.write(`\n收到 ${signal}，正在关闭…\n`);
+    pool.stopAll();
+    hub.close();
+    server.close(() => {
+      logger.info('服务已关闭');
+      process.exit(0);
+    });
+    // 兜底：5 秒还没关干净就强退，避免挂住终端。
+    setTimeout(() => process.exit(0), 5000).unref?.();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  return { server, pool, hub, logger, port, host };
+}
+
+// 直接执行时才启动。
+if (import.meta.url === `file://${process.argv[1]}`) {
+  startServer().catch((err) => {
+    process.stderr.write(`启动失败: ${err.message}\n`);
+    process.exit(1);
+  });
+}

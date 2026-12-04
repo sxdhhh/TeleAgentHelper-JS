@@ -1,0 +1,22 @@
+# 依赖（本项目零依赖，但保留惯例）
+node_modules/
+
+# 运行时数据：会话与凭据，绝不能入库
+*.log
+accounts.json
+cred.enc
+session.json
+
+# 本地临时文件
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+
+# 诊断产物
+tools/*.local.mjs
+/tmp/
+
+# 编辑器
+.vscode/
+.idea/
