@@ -146,6 +146,61 @@ main{padding:20px;max-width:1280px;margin:0 auto}
 
 .empty{text-align:center;color:var(--dim);padding:60px 20px}
 .empty h3{color:var(--fg);margin:0 0 8px;font-weight:600}
+
+/* ── 运维区（隧道 / 更新）───────────────────────────────────── */
+.ops{
+  display:grid;gap:13px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));
+  margin-bottom:18px;
+}
+.op-card{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:15px 16px;
+}
+.op-card h2{
+  margin:0 0 12px;font-size:14px;font-weight:600;
+  display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+}
+.op-card h2 .dim-text{font-weight:400;font-size:12px}
+.dim-text{color:var(--dim);font-size:12.5px;word-break:break-all}
+.empty-mini{color:var(--dim);font-size:13px;padding:6px 0}
+
+.tunnel-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.tunnel-row .spacer{flex:1;min-width:0}
+
+.badge.bad{color:var(--err);border-color:#4a2727;background:#241618}
+.badge.warn-badge{color:var(--warn);border-color:#4d3f1f;background:#241f14}
+
+.url-row{display:flex;gap:7px;margin:10px 0 6px}
+.url-row input{
+  flex:1;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  background:#0b0d11;color:var(--ok);
+}
+.url-row button{flex:none;white-space:nowrap}
+
+.tunnel-warn{
+  background:#1b1416;border:1px solid #3a2426;border-radius:9px;padding:12px;
+}
+.tunnel-warn strong{display:block;margin-bottom:8px;color:#ffb4b0;font-size:13px}
+.tunnel-warn button{margin-top:10px}
+
+.hint-pre{
+  margin:0;padding:9px 11px;background:#0b0d11;border:1px solid var(--line);
+  border-radius:7px;font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  white-space:pre-wrap;word-break:break-all;color:#9aa4b5;max-height:190px;overflow:auto;
+}
+.err-pre{color:#e5a19c;border-color:#3a2426;background:#160f10}
+
+.tunnel-logs{margin-top:11px}
+.tunnel-logs summary{
+  cursor:pointer;color:var(--dim);font-size:12.5px;user-select:none;
+  padding:4px 0;
+}
+.tunnel-logs summary:hover{color:var(--fg)}
+.tunnel-logs pre{
+  margin:8px 0 0;padding:9px 11px;background:#0b0d11;border:1px solid var(--line);
+  border-radius:7px;font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  white-space:pre-wrap;word-break:break-all;color:#8b93a3;max-height:240px;overflow:auto;
+}
 </style>
 </head>
 <body>
@@ -181,6 +236,20 @@ main{padding:20px;max-width:1280px;margin:0 auto}
   <div class="toolbar">
     <input class="grow" id="filter" placeholder="按账号名筛选…">
   </div>
+
+  <!-- 运维区：内网穿透 + 一键更新 -->
+  <div class="ops">
+    <section class="op-card" id="tunnelCard">
+      <h2>内网穿透 <span class="dim-text">Cloudflare 隧道</span></h2>
+      <div id="tunnelPanel"><div class="empty-mini">正在读取隧道状态…</div></div>
+    </section>
+
+    <section class="op-card" id="updateCard">
+      <h2>版本更新 <span class="dim-text" id="versionTag"></span></h2>
+      <div id="updatePanel"><div class="empty-mini">正在检查更新…</div></div>
+    </section>
+  </div>
+
   <div class="grid" id="grid"></div>
   <div class="empty hidden" id="empty">
     <h3>还没有账号</h3>

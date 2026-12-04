@@ -8,6 +8,8 @@
 
 const $ = (sel) => document.querySelector(sel);
 
+import { initExtras } from './extras.js';
+
 /** 运行时状态。 */
 const state = {
   token: '',
@@ -1207,6 +1209,17 @@ async function enter(token) {
   connectEvents();
   pollLogs();
   setInterval(pollLogs, 5000);
+
+  // 运维区（隧道 + 更新）。放在 enter() 里而不是 boot()：
+  // 这两个面板要打需要登录的接口，未登录时初始化会一路 401。
+  initExtras({
+    api,
+    toast,
+    esc,
+    openModal,
+    closeModal,
+    state,
+  });
 
   // 还在默认密码就提醒改。
   if (state.mustChange) {

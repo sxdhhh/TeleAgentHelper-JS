@@ -24,6 +24,14 @@ import {
 } from '../pool/transfer.js';
 import { TeleAgentClient, parsePoints } from '../teleagent/client.js';
 import { INSTANCE_STATUS_RUNNING } from '../teleagent/errors.js';
+import {
+  applyUpdate,
+  checkUpdate,
+  installRoot,
+  isGitCheckout,
+  readUpdateLog,
+  stageUpdate,
+} from '../update/updater.js';
 
 /**
  * 创建路由处理器。
@@ -33,7 +41,22 @@ import { INSTANCE_STATUS_RUNNING } from '../teleagent/errors.js';
  * @param {() => object} deps.info 服务信息（版本、启动时间等）
  * @param {() => string[]} [deps.recentLogs] 最近的日志行
  */
-export function createRouter({ pool, info, recentLogs, auth = null }) {
+export function createRouter({
+  pool,
+  info,
+  recentLogs,
+  auth = null,
+  tunnel = null,
+  version = '',
+}) {
+  /**
+   * 取隧道管理器。
+   *
+   * 支持传对象或取值函数：`main.js` 里 TunnelManager 要在 createHttpServer
+   * 之后构造（它需要 hub 广播状态），所以那边传的是 `() => tunnel`。
+   */
+  const getTunnel = () => (typeof tunnel === 'function' ? tunnel() : tunnel);
+
   return async function handler(req, res, url, hub) {
     const path = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
@@ -484,6 +507,135 @@ export function createRouter({ pool, info, recentLogs, auth = null }) {
       const lines = Number.parseInt(url.searchParams.get('lines') || '100', 10);
       const all = recentLogs ? recentLogs() : [];
       sendJson(res, 200, { ok: true, lines: all.slice(-Math.min(lines, 500)) });
+      return true;
+    }
+
+    // ── 内网穿透（Cloudflare 隧道）─────────────────────────────
+    //
+    // `probe` 只读，用来决定面板上的按钮是否可点：
+    //   找不到 cloudflared、或者找到了但跑不起来（架构不对），
+    //   都会在用户点之前就把原因讲清楚。
+    if (path === '/api/tunnel' && method === 'GET') {
+      const t = getTunnel();
+      if (!t) {
+        sendJson(res, 200, { ok: true, available: false, state: 'disabled', reason: 'tunnel-unavailable' });
+        return true;
+      }
+      const env = t.probe();
+      sendJson(res, 200, {
+        ok: true,
+        // snapshot 先展开，probe 结果放后面覆盖 —— 两者都有 binarySource /
+        // 版本字段，顺序反了会让 probe 的探测结果被空值盖掉（真实踩过）。
+        ...t.snapshot(),
+        available: env.available,
+        reason: env.reason,
+        hint: env.hint || '',
+        binaryPath: env.path || '',
+        binarySource: env.source || '',
+        binaryVersion: env.version || '',
+      });
+      return true;
+    }
+
+    if (path === '/api/tunnel/start' && method === 'POST') {
+      const t = getTunnel();
+      if (!t) {
+        sendError(res, 400, '当前环境未启用隧道功能');
+        return true;
+      }
+      const body = await readJsonBody(req);
+      try {
+        await t.start({
+          mode: body.mode === 'token' ? 'token' : 'quick',
+          target: String(body.target || ''),
+          token: String(body.token || ''),
+        });
+        sendJson(res, 200, { ok: true, ...t.snapshot() });
+      } catch (err) {
+        sendError(res, 400, err.message, { tunnel: t.snapshot() });
+      }
+      return true;
+    }
+
+    if (path === '/api/tunnel/stop' && method === 'POST') {
+      const t = getTunnel();
+      if (!t) {
+        sendError(res, 400, '当前环境未启用隧道功能');
+        return true;
+      }
+      await t.stop();
+      sendJson(res, 200, { ok: true, ...t.snapshot() });
+      return true;
+    }
+
+    // ── 更新 ──────────────────────────────────────────────────
+    //
+    // `apply` 会下载新版本、覆盖安装目录、然后重启服务。
+    // 响应发出去之后才真正退出，否则前端看不到「已开始更新」。
+    if (path === '/api/update/check' && method === 'GET') {
+      try {
+        const result = await checkUpdate(version);
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          installRoot: installRoot(),
+          gitCheckout: isGitCheckout(installRoot()),
+        });
+      } catch (err) {
+        sendError(res, 502, err.message);
+      }
+      return true;
+    }
+
+    if (path === '/api/update/log' && method === 'GET') {
+      sendJson(res, 200, { ok: true, ...readUpdateLog(installRoot()) });
+      return true;
+    }
+
+    if (path === '/api/update/apply' && method === 'POST') {
+      let staged;
+      try {
+        const info = await checkUpdate(version);
+        if (!info.downloadable) throw new Error(info.reason || '当前平台没有可用的更新包');
+        if (!info.hasUpdate) throw new Error(`已经是最新版本（${version}）`);
+        staged = await stageUpdate({ info });
+      } catch (err) {
+        sendError(res, 400, err.message);
+        return true;
+      }
+
+      const root = installRoot();
+      let launched;
+      try {
+        launched = applyUpdate({
+          stagingRoot: staged.stagingRoot,
+          installRoot: root,
+          version: staged.version,
+        });
+      } catch (err) {
+        sendError(res, 500, `启动更新助手失败：${err.message}`);
+        return true;
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        from: version,
+        to: staged.version,
+        files: staged.fileCount,
+        verified: staged.verified,
+        sha256: staged.sha256,
+        logPath: launched.logPath,
+        helperPid: launched.pid,
+        message: '更新助手已启动，服务即将重启。页面会自动重连。',
+      });
+
+      // 给响应一点时间落盘，然后退出让 helper 接管覆盖文件。
+      setTimeout(() => {
+        pool.stopAll();
+        getTunnel()?.dispose();
+        hub.close();
+        process.exit(0);
+      }, 900).unref?.();
       return true;
     }
 

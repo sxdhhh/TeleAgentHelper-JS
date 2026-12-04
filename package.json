@@ -1,6 +1,6 @@
 {
   "name": "teleagent-helper",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "TeleAgent 云电脑助手（Node.js 版）：多账号保活、每日签到、登录态自动续期，服务模式运行，零运行时依赖",
   "type": "module",
   "bin": {
@@ -21,7 +21,7 @@
     "start": "node ./src/server/main.js",
     "serve": "node ./src/server/main.js",
     "cli": "node ./src/cli/main.js",
-    "test": "node --test test/crypto.test.js test/smslogin.test.js test/captcha189.test.js test/redirect.test.js test/pool-autologin.test.js test/refresh-guard.test.js test/web-contract.test.js test/auth.test.js test/launcher.test.js test/passphrase.test.js test/entry-guard.test.js",
+    "test": "node --test test/crypto.test.js test/smslogin.test.js test/captcha189.test.js test/redirect.test.js test/pool-autologin.test.js test/refresh-guard.test.js test/web-contract.test.js test/auth.test.js test/launcher.test.js test/passphrase.test.js test/entry-guard.test.js test/tunnel-update.test.js",
     "smoke": "node test/storage-smoke.mjs",
     "check": "node --check src/server/main.js && node --check src/index.js",
     "bundle": "node scripts/bundle.mjs",

@@ -66,6 +66,46 @@ test('全局接口在前端都有调用点', () => {
   );
 });
 
+test('隧道与更新接口在前端都有调用点', () => {
+  // 这两块功能在独立的 extras.js 里（app.js 已经很长了）。
+  const extras = readFileSync(join(root, 'src/server/web/extras.js'), 'utf8');
+
+  const needed = [
+    '/api/tunnel',       // 状态探测
+    '/api/tunnel/start', // 一键启动
+    '/api/tunnel/stop',  // 停止
+    '/api/update/check', // 检查更新
+    '/api/update/apply', // 一键更新
+  ];
+  for (const path of needed) {
+    assert.ok(extras.includes(path), `前端没有调用 ${path}`);
+    assert.ok(routes.includes(path), `后端没有实现 ${path}`);
+  }
+});
+
+test('隧道 URL 出现后要能一键复制到剪贴板', () => {
+  const extras = readFileSync(join(root, 'src/server/web/extras.js'), 'utf8');
+  assert.ok(extras.includes('copyText'), '应有复制实现');
+  assert.ok(extras.includes('clipboard.writeText'), '应优先用 Clipboard API');
+  // Clipboard API 只在安全上下文可用；通过局域网 http 访问时必须有降级，
+  // 否则用户点了「复制」什么都不会发生。
+  assert.ok(extras.includes('execCommand'), '应保留 execCommand 降级路径');
+  assert.ok(extras.includes('data-x="copyTunnel"'), '应有复制按钮');
+});
+
+test('页面加载 extras 模块并注入依赖', () => {
+  assert.ok(
+    web.includes("from './extras.js'"),
+    'app.js 应引入 extras 模块',
+  );
+  assert.ok(web.includes('initExtras('), 'app.js 应初始化 extras');
+
+  // 初始化必须在 enter() 里：这些接口都要登录，放 boot() 会一路 401。
+  const enter = web.slice(web.indexOf('async function enter('));
+  const body = enter.slice(0, enter.indexOf('function loginWithPassword'));
+  assert.ok(body.includes('initExtras('), 'initExtras 应在登录成功后调用');
+});
+
 test('添加账号表单自带登录，不是加完再点登录', () => {
   // 「添加」必须能直接提交登录：否则用户加完看到「需登录」还要再点一次。
   const add = web.slice(web.indexOf('async function modalAdd()'));

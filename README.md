@@ -37,11 +37,19 @@ CI 会为每个平台打一份包，里面含 `runtime/node`（官方二进制�
 | 平台 | 文件 |
 |---|---|
 | Windows x64 | `teleagent-helper-*-win32-x64.zip` |
+| Windows 32 位 (x86) | `teleagent-helper-*-win32-ia32.zip` |
 | Windows ARM64 | `teleagent-helper-*-win32-arm64.zip` |
 | Linux x64 | `teleagent-helper-*-linux-x64.tar.gz` |
 | Linux ARM64 | `teleagent-helper-*-linux-arm64.tar.gz` |
 | macOS Intel | `teleagent-helper-*-darwin-x64.tar.gz` |
 | macOS Apple Silicon | `teleagent-helper-*-darwin-arm64.tar.gz` |
+
+包里除了 Node 运行时，还带一份 `runtime/cloudflared`（内网穿透用，
+见 [内网穿透](#内网穿透cloudflare-隧道)）。因此包体比只带 Node 时大约 +36 MB。
+
+> Windows ARM64 的包里**没有** cloudflared —— 上游 Cloudflare 官方 release
+> 只提供 386 和 amd64 两种 Windows 二进制，没有 ARM64。这个平台上要穿透
+> 需要自己装一份，面板会给出提示。
 
 ```bash
 tar xzf teleagent-helper-*-linux-x64.tar.gz
@@ -74,6 +82,96 @@ npm run bundle:local            # 不下载，拿当前 node 顶替（只看结�
 
 包含 SHA256 校验（比对官方 `SHASUMS256.txt`）与打包后自检
 （用包内的 node 真加载一次项目入口）。
+
+---
+
+## 内网穿透（Cloudflare 隧道）
+
+发布包里带一份 `runtime/cloudflared`，所以**不需要单独安装**。面板上有
+「一键启动隧道」按钮，点一下会：
+
+1. 启动 `cloudflared tunnel --url http://127.0.0.1:<端口>`
+2. 从 cloudflared 的输出里解析出云端分配的地址
+3. 把地址显示在面板上，并**自动复制到剪贴板**
+
+得到的地址形如：
+
+```
+https://seeds-alerts-random-victor.trycloudflare.com
+```
+
+发给别人，对方直接就能打开面板（**仍然需要面板密码** —— 隧道只解决
+「怎么连进来」，不绕过鉴权）。
+
+### 两种模式
+
+| 模式 | 需要账号 | 地址 | 用途 |
+|---|---|---|---|
+| 快速隧道 | 不需要 | 每次启动都变 | 临时给朋友看一眼 |
+| 命名隧道 | 需要 | 固定不变 | 长期使用 |
+
+命名隧道需要在 Cloudflare Zero Trust → Networks → Tunnels 里创建，
+然后在面板里点「用固定域名（token）」粘贴 token。token 只存在服务端
+内存里，不落盘、不写日志。
+
+### 找不到 cloudflared 时
+
+查找顺序：
+
+1. 环境变量 `TELEAGENT_CLOUDFLARED` 指定的路径
+2. 包内 `runtime/cloudflared[.exe]`
+3. 系统 `PATH` 里的 `cloudflared`
+
+三个都找不到时，面板会显示完整的原因和解决办法，而不是给一个点了没反应的按钮。
+
+### 常见问题
+
+- **等 90 秒还没地址**：多半是出站 7844 端口被防火墙拦了（cloudflared
+  要用它连 Cloudflare 边缘），或者 DNS 解析不了 `region1.v2.argotunnel.com`。
+- **提示「跑不起来」**：架构不对。比如在 arm64 机器上放了 amd64 的二进制，
+  执行会报 `Illegal instruction`。
+- **复制没反应**：通过局域网 http 访问时，浏览器的 Clipboard API 不可用
+  （它要求 https 或 localhost）。页面会自动降级为选中文本，按 Ctrl+C 即可。
+
+---
+
+## 一键更新
+
+面板的「版本更新」卡片会查 GitHub 上最新的 release tag，有新版就出现
+「一键更新」按钮。点下去之后：
+
+1. 下载对应平台的发布包（自动识别当前平台，如 `linux-arm64`）
+2. 用 release 里的 `SHA256SUMS.txt` 校验完整性
+3. 解压到临时目录（纯 Node 实现，不依赖 `unzip` / `python3`）
+4. 启动一个独立助手进程，本进程退出后由它覆盖程序文件
+5. 按原来的参数自动重启服务，页面自动重连
+
+### 为什么更新要绕这么大一圈
+
+正在运行的进程无法替换自己的代码：Windows 上文件被占用会直接 `EBUSY`；
+Linux 上虽然能覆盖，但内存里跑的还是旧代码，行为难以预料。所以替换动作
+交给一个独立进程，它等父进程真正退出后再动手。
+
+### 用户数据不受影响
+
+更新只覆盖**安装目录**里的程序文件。数据目录（账号、凭据、口令、设置）
+在安装目录之外，完全不动：
+
+| 平台 | 数据目录 |
+|---|---|
+| Linux | `~/.local/share/CtyunHelper` |
+| macOS | `~/Library/Application Support/CtyunHelper` |
+| Windows | `%LOCALAPPDATA%\CtyunHelper` |
+
+更新过程会写日志到安装目录下的 `teleagent-update.log`，出问题就看它。
+
+### 命令行也能更新
+
+```bash
+./start.sh update
+```
+
+逻辑与面板一致，适合没有图形界面的服务器。
 
 ---
 
@@ -271,7 +369,13 @@ node tools/e2e-sms.mjs <手机号>                  # 交互式：发码→输�
 | `POST /api/accounts/import` | 导入 |
 | `POST /api/pool/start` / `stop` | 启停号池 |
 | `GET /api/logs?lines=N` | 日志 |
-| `GET /events?token=` | SSE 实时推送 |
+| `GET /api/tunnel` | 隧道状态 + cloudflared 探测结果 |
+| `POST /api/tunnel/start` | 启动隧道（`mode: quick \| token`） |
+| `POST /api/tunnel/stop` | 停止隧道 |
+| `GET /api/update/check` | 检查最新 release（返回 hasUpdate / asset） |
+| `POST /api/update/apply` | 下载并更新到最新版，然后重启 |
+| `GET /api/update/log` | 上次更新的日志 |
+| `GET /events?token=` | SSE 实时推送（含 `tunnel` 事件） |
 
 ---
 

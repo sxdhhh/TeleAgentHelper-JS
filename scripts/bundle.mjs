@@ -44,6 +44,31 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /** 默认内置的 Node 版本。选 LTS，别用 Current。 */
 const DEFAULT_NODE = 'v22.23.5';
 
+/**
+ * 内置 cloudflared 的版本。
+ *
+ * 和 Node 运行时不同，cloudflared 我们只固定一个版本 —— 它是可选的
+ * 附加能力（内网穿透），版本漂移带来的风险大于收益。要升级就改这里。
+ */
+const CLOUDFLARED_VERSION = '2026.12.0';
+
+/**
+ * 各平台 cloudflared 的官方资产名。
+ *
+ * 注意 Windows ARM64：官方 release **没有** 这个资产（只有 386 和 amd64）。
+ * 所以 win32-arm64 的包里不会有 cloudflared，面板会提示用户自己装。
+ * 这不是遗漏，是上游就没提供。
+ */
+const CLOUDFLARED_ASSETS = {
+  'linux-x64': { asset: 'cloudflared-linux-amd64', kind: 'raw' },
+  'linux-arm64': { asset: 'cloudflared-linux-arm64', kind: 'raw' },
+  'darwin-x64': { asset: 'cloudflared-darwin-amd64.tgz', kind: 'tgz' },
+  'darwin-arm64': { asset: 'cloudflared-darwin-arm64.tgz', kind: 'tgz' },
+  'win32-x64': { asset: 'cloudflared-windows-amd64.exe', kind: 'raw' },
+  'win32-ia32': { asset: 'cloudflared-windows-386.exe', kind: 'raw' },
+  // win32-arm64 故意留空：上游没有对应二进制。
+};
+
 /** 各平台官方包的后缀与内部路径。 */
 const TARGETS = {
   'linux-x64': { os: 'linux', arch: 'x64', ext: 'tar.xz', dir: 'linux-x64' },
@@ -280,6 +305,47 @@ if (!isWin) {
   // start.sh 也必须可执行
   const shPath = join(stageDir, 'start.sh');
   if (existsSync(shPath)) chmodSync(shPath, 0o755);
+}
+
+// 3.5) cloudflared（内网穿透用，可选能力）
+//
+// 拿不到不算失败：没有它服务照常跑，只是面板上的隧道按钮会提示
+// 「没找到 cloudflared」。把打包卡死在这里没有意义。
+step('准备 cloudflared（内网穿透）');
+const cfSpec = CLOUDFLARED_ASSETS[key];
+const cfExeName = isWin ? 'cloudflared.exe' : 'cloudflared';
+const cfTarget = join(runtimeDir, cfExeName);
+
+if (!cfSpec) {
+  log(`跳过：${key} 没有官方 cloudflared 二进制（上游未提供）`);
+} else if (opts.localNode) {
+  log('跳过：--local-node 模式下不下载 cloudflared');
+} else {
+  try {
+    const cfUrl =
+      `https://github.com/cloudflare/cloudflared/releases/download/` +
+      `${CLOUDFLARED_VERSION}/${cfSpec.asset}`;
+    const cfCache = join(ROOT, '.cache', `cloudflared-${CLOUDFLARED_VERSION}-${cfSpec.asset}`);
+    download(cfUrl, cfCache);
+
+    if (cfSpec.kind === 'tgz') {
+      // darwin 的资产是 tar.gz，里面就一个 cloudflared 文件。
+      const cfWork = join(workDir, 'cloudflared');
+      rmSync(cfWork, { recursive: true, force: true });
+      mkdirSync(cfWork, { recursive: true });
+      run('tar', ['-xzf', cfCache, '-C', cfWork]);
+      copyFileSync(join(cfWork, 'cloudflared'), cfTarget);
+    } else {
+      copyFileSync(cfCache, cfTarget);
+    }
+
+    if (!isWin) chmodSync(cfTarget, 0o755);
+    const cfMb = (statSync(cfTarget).size / 1024 / 1024).toFixed(0);
+    log(`cloudflared ${CLOUDFLARED_VERSION}：${cfMb} MB（${cfSpec.asset}）`);
+  } catch (err) {
+    // 不阻断打包：用户仍然能用「自己装 cloudflared」的路径。
+    log(`下载失败（不阻断打包）：${err.message}`);
+  }
 }
 
 // 4) 写一份运行时说明，方便用户知道这是什么

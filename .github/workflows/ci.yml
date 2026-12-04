@@ -152,6 +152,30 @@ jobs:
             fi
           done
 
+          echo
+          echo "=== 校验 cloudflared（内网穿透）==="
+          # win32-arm64 上游没有 cloudflared 二进制，必须跳过，否则 CI 红。
+          for t in linux-x64 linux-arm64 win32-x64 win32-ia32 darwin-x64 darwin-arm64; do
+            tgz="dist/teleagent-helper-$V-$t.tar.gz"
+            zip="dist/teleagent-helper-$V-$t.zip"
+            if [ -f "$tgz" ]; then
+              if tar tzf "$tgz" | grep -qE 'runtime/cloudflared$'; then
+                echo "  OK  $t (cloudflared)"
+              else
+                echo "::error file=$tgz::$t 缺少 runtime/cloudflared"
+                exit 1
+              fi
+            elif [ -f "$zip" ]; then
+              if python3 -c "import sys,zipfile; sys.exit(0 if any(n.endswith('runtime/cloudflared.exe') for n in zipfile.ZipFile(sys.argv[1]).namelist()) else 1)" "$zip"; then
+                echo "  OK  $t (cloudflared.exe)"
+              else
+                echo "::error file=$zip::$t 缺少 runtime/cloudflared.exe"
+                exit 1
+              fi
+            fi
+          done
+          echo "  SKIP win32-arm64（上游无该平台 cloudflared）"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-packages

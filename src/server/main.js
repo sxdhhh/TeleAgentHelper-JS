@@ -15,6 +15,9 @@
 
 import { parseArgs } from 'node:util';
 import { networkInterfaces } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { isDirectRun } from '../is-direct-run.js';
 
@@ -26,8 +29,23 @@ import { loadPool } from '../pool/store.js';
 import { Logger } from '../logging/index.js';
 import { dataDir } from '../storage/index.js';
 import { resolvePassphrase } from '../storage/passphrase.js';
+import { TunnelManager } from '../tunnel/manager.js';
 
-const VERSION = '2.0.0';
+/**
+ * 版本号从 package.json 读，不在这里写死。
+ *
+ * 之前是硬编码的常量，升 package.json 的版本时这里忘了改，
+ * 结果「检查更新」拿本机版本去比，永远判成已是最新。
+ */
+const VERSION = (() => {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const pkg = JSON.parse(readFileSync(join(here, '..', '..', 'package.json'), 'utf8'));
+    return String(pkg.version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+})();
 
 const USAGE = `teleagent-server —— TeleAgent 云电脑助手服务
 
@@ -157,8 +175,13 @@ export async function startServer(argv = process.argv.slice(2)) {
   });
 
   const startedAt = new Date();
+
   const router = createRouter({
     pool,
+    version: VERSION,
+    // tunnel 在下面 createHttpServer 之后才构造（它需要 hub 广播），
+    // 这里用一个取值函数，避免 TDZ 引用错误。
+    tunnel: () => tunnel,
     info: () => ({
       version: VERSION,
       startedAt: startedAt.toISOString(),
@@ -177,6 +200,14 @@ export async function startServer(argv = process.argv.slice(2)) {
     auth,
     token,
     log: (level, message, extra) => logger[level]?.(message, extra),
+  });
+
+  // 隧道：默认转发到本机面板自己。用 127.0.0.1 而不是 host ——
+  // 隧道是本机出站，走回环最快也最稳（即便服务绑在 0.0.0.0）。
+  const tunnel = new TunnelManager({
+    log: (level, message, extra) => logger[level]?.(message, extra),
+    defaultTarget: () => `http://127.0.0.1:${port}`,
+    onChange: (snapshot) => hub.broadcast('tunnel', snapshot),
   });
 
   await new Promise((resolve, reject) => {

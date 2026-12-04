@@ -4,10 +4,12 @@
 #
 #  用法:
 #    ./start.sh                 本机启动（只听 127.0.0.1）
-#    ./start.sh lan             局域网启动（自动生成 token）
+#    ./start.sh lan             局域网启动
 #    ./start.sh lan 9000        局域网 + 指定端口
+#    ./start.sh tunnel          本机启动 + 自动开 Cloudflare 隧道
 #    ./start.sh stop            停止后台服务
 #    ./start.sh status          查看后台服务状态
+#    ./start.sh update          检查并安装最新版本
 # ═══════════════════════════════════════════════════════════════
 
 set -euo pipefail
@@ -62,6 +64,44 @@ if [ "${1:-}" = "status" ]; then
     exit 1
   fi
   exit 0
+fi
+
+# ── 子命令: update ──────────────────────────────────────────────
+# 命令行也能更新（不用开浏览器）。逻辑与面板里的一致：
+# 查最新 release → 下载对应平台的包 → 校验 → 交给 helper 替换。
+if [ "${1:-}" = "update" ]; then
+  # 更新时也要先找到 node：发布包里可能只有 runtime/node。
+  if [ -x "./runtime/node" ]; then
+    UPD_NODE="./runtime/node"
+  elif command -v node >/dev/null 2>&1; then
+    UPD_NODE="node"
+  else
+    die "没找到 Node 运行时，无法执行更新"
+  fi
+  exec "$UPD_NODE" -e "
+  (async () => {
+    const { checkUpdate, stageUpdate, applyUpdate, installRoot } =
+      await import('./src/update/updater.js');
+    const pkg = (await import('node:fs')).readFileSync('./package.json', 'utf8');
+    const current = JSON.parse(pkg).version;
+    console.log('当前版本: ' + current);
+    const info = await checkUpdate(current);
+    if (!info.downloadable) { console.error('无法更新: ' + info.reason); process.exit(1); }
+    if (!info.hasUpdate) { console.log('已是最新版本 ' + info.latestVersion); process.exit(0); }
+    console.log('发现新版本 ' + info.latestVersion + '，开始下载 ' + info.asset.name + ' …');
+    const staged = await stageUpdate({ info, onProgress: (s) => console.log('  ' + s) });
+    console.log('已解压 ' + staged.fileCount + ' 个文件到临时目录');
+    const launched = applyUpdate({
+      stagingRoot: staged.stagingRoot,
+      installRoot: installRoot(),
+      version: staged.version,
+    });
+    console.log('更新助手已启动（PID ' + launched.pid + '），本进程退出后开始替换。');
+    console.log('日志: ' + launched.logPath);
+    console.log('请稍等几秒后重新执行 ./start.sh');
+    process.exit(0);
+  })().catch((e) => { console.error('更新失败: ' + e.message); process.exit(1); });
+  "
 fi
 
 # ── 定位 Node ───────────────────────────────────────────────────
