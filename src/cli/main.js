@@ -11,6 +11,8 @@
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 
+import { isDirectRun } from '../is-direct-run.js';
+
 import { TeleAgentClient, parsePoints, activityCompleted, pickSignInActivity } from '../teleagent/client.js';
 import { passwordLogin } from '../teleagent/login.js';
 import { Runtime } from '../runtime.js';
@@ -497,7 +499,8 @@ async function main(argv) {
 }
 
 // 只有直接执行时才跑 main（被 import 时不要执行）。
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 用 isDirectRun 而不是 `file://${argv[1]}` —— 后者在 Windows 上恒为假。
+if (isDirectRun(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code ?? 0;
   });

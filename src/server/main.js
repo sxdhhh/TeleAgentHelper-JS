@@ -16,6 +16,8 @@
 import { parseArgs } from 'node:util';
 import { networkInterfaces } from 'node:os';
 
+import { isDirectRun } from '../is-direct-run.js';
+
 import { createAuth } from './auth.js';
 import { createHttpServer } from './http.js';
 import { createRouter } from './routes.js';
@@ -234,8 +236,8 @@ export async function startServer(argv = process.argv.slice(2)) {
   return { server, pool, hub, logger, port, host };
 }
 
-// 直接执行时才启动。
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 直接执行时才启动（详见 src/is-direct-run.js 里记录的那个 Windows 坑）。
+if (isDirectRun(import.meta.url)) {
   startServer().catch((err) => {
     process.stderr.write(`启动失败: ${err.message}\n`);
     process.exit(1);
