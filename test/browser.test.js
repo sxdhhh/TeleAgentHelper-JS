@@ -215,9 +215,46 @@ test('Linux 下必须带 --no-sandbox 与 --disable-dev-shm-usage', () => {
 
 test('健康检查要覆盖「页面死」与「token 老」两种情况', () => {
   const source = readFileSync(join(root, 'src/browser/keepalive.js'), 'utf8');
-  assert.ok(source.includes('Runtime.evaluate'), '应用 CDP 探活页面');
+  assert.ok(source.includes('CLINK_STATE_EXPRESSION'), '应用 Clink 状态表达式探活');
   assert.ok(source.includes('TOKEN_REFRESH_MS'), '应有 token 刷新阈值');
   assert.ok(source.includes('#reopen'), '应有重开逻辑');
+});
+
+test('健康检查必须以 Clink 连接状态为准，不能只看页面存活', () => {
+  const source = readFileSync(join(root, 'src/browser/keepalive.js'), 'utf8');
+  // 这是「面板显示正常、云电脑却关机」那一类事故的防线：
+  // 页面活着但 Clink 断开时，保活其实已经失效了。
+  assert.ok(source.includes('Clink 连接已断开'), '必须能识别「页面在、连接断」');
+  assert.match(
+    source,
+    /clink\.injected && !clink\.open/,
+    '判定应基于 Clink 的 open 状态',
+  );
+  // 偶发断开不能立刻重开（网络抖动），要连续失败才动手。
+  assert.ok(source.includes('healthFailures'), '应有连续失败计数');
+  // 重开前必须关掉旧标签页，否则标签页会越积越多把内存吃光。
+  assert.ok(source.includes('#closeTab'), '重开前应关闭旧标签页');
+  assert.match(source, /#closeTab\(\);\s*\n\s*await this\.#openDesktop\(\)/, '重开顺序应是先关后开');
+});
+
+test('连接监控必须注入在导航之前', () => {
+  const source = readFileSync(join(root, 'src/browser/keepalive.js'), 'utf8');
+  // 顺序错了就抓不到 Clink 建连（页面启动时立即建连）。
+  const addScript = source.indexOf('addScriptToEvaluateOnNewDocument');
+  const navigate = source.indexOf("'Page.navigate'");
+  assert.ok(addScript > 0, '应注入监控脚本');
+  assert.ok(navigate > 0, '应导航到桌面页');
+  assert.ok(addScript < navigate, '注入必须早于导航，否则漏掉早期建连');
+});
+
+test('监控脚本只关心 clinkProxy 连接', () => {
+  const monitor = readFileSync(join(root, 'src/browser/wsmonitor.js'), 'utf8');
+  // 埋点/统计的 WebSocket 也会跑，不能把它们当成保活连接。
+  assert.ok(monitor.includes('clinkProxy'), '应只记录 Clink 连接');
+  assert.ok(monitor.includes('__teleagentWs'), '应暴露状态给健康检查读');
+  // 必须保住原有构造器的常量与原型，否则会破坏页面自身逻辑。
+  assert.ok(monitor.includes('Patched.prototype'), '应保留原型链');
+  assert.ok(monitor.includes('Patched.OPEN'), '应保留常量');
 });
 
 test('停止时必须收掉浏览器进程', () => {
@@ -242,5 +279,28 @@ test('深度保活失败不能拖垮账号本身', () => {
     manager,
     /deep\.start\(\)\.catch/,
     'deep.start() 必须有 catch，不能让它冒泡成账号启动失败',
+  );
+});
+
+test('必须有看门狗把挂掉的保活拉回来', () => {
+  const manager = readFileSync(join(root, 'src/pool/manager.js'), 'utf8');
+  // 浏览器崩溃/被杀之后，没有看门狗状态会永远停在 error，
+  // 云电脑就再也没人保活 —— 这是「面板异常但没人发现」的根因。
+  assert.ok(manager.includes('watchdog'), '应有看门狗定时器');
+  assert.match(manager, /deep\.wantRunning/, '看门狗应尊重用户意图');
+  assert.ok(
+    manager.includes("abort.signal.addEventListener('abort'"),
+    '账号停止时必须清掉看门狗',
+  );
+});
+
+test('用户点停止之后不能被自动拉起', () => {
+  const source = readFileSync(join(root, 'src/browser/keepalive.js'), 'utf8');
+  // 这是保证「停止」按钮真的能停住的唯一办法。
+  assert.ok(source.includes('wantRunning = false'), 'stop/dispose 应清掉运行意图');
+  assert.match(
+    source,
+    /keepIntent/,
+    '内部重启（start 里先 stop）不能清掉用户意图',
   );
 });

@@ -298,6 +298,36 @@ export class PoolManager {
       worker.deep = deep;
       state.deep = deep.snapshot();
 
+      // 看门狗：浏览器崩了、页面挂了、连接断了之后必须自己回来。
+      //
+      // 没有这一层的话，浏览器进程一旦退出（内存不足、被杀、崩溃），
+      // 状态会永远停在 error，云电脑就再也没人保活了 —— 这正是
+      // 「面板显示异常、但其实早就关机」的成因。
+      const watchdog = setInterval(async () => {
+        if (abort.signal.aborted) return;
+        const snap = deep.snapshot();
+        // 只有「应该活着却没活着」才重启。
+        const shouldRun = deep.wantRunning;
+        if (!shouldRun) return;
+        if (snap.state === 'running' && snap.clinkOpen) return;
+        if (snap.state === 'starting') return;
+        // running 但连接断了：交给它自己的健康检查连（连续两次失败才会重开）。
+        if (snap.state === 'running') return;
+
+        this.log('warn', '深度保活状态异常，尝试重启', {
+          id,
+          state: snap.state,
+          error: snap.error,
+        });
+        try {
+          await deep.start();
+        } catch (err) {
+          this.log('warn', '深度保活重启失败，下轮再试', { id, error: err.message });
+        }
+      }, 60_000);
+      watchdog.unref?.();
+      abort.signal.addEventListener('abort', () => clearInterval(watchdog), { once: true });
+
       deep.start().catch((err) => {
         this.log('warn', '深度保活启动失败（退化为关机后拉起模式）', {
           id,

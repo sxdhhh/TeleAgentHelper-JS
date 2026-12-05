@@ -1,6 +1,6 @@
 {
   "name": "teleagent-helper",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "TeleAgent 云电脑助手（Node.js 版）：多账号保活、每日签到、登录态自动续期，服务模式运行，零运行时依赖",
   "type": "module",
   "bin": {
@@ -25,7 +25,8 @@
     "smoke": "node test/storage-smoke.mjs",
     "check": "node --check src/server/main.js && node --check src/index.js",
     "bundle": "node scripts/bundle.mjs",
-    "bundle:local": "node scripts/bundle.mjs --local-node"
+    "bundle:local": "node scripts/bundle.mjs --local-node",
+    "test:e2e": "node test/e2e-deep.mjs"
   },
   "keywords": [
     "teleagent",

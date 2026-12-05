@@ -85,6 +85,82 @@ npm run bundle:local            # 不下载，拿当前 node 顶替（只看结�
 
 ---
 
+## 深度保活（让云电脑不关机）
+
+普通心跳只续约会话，**不会**让云电脑保持在线。要有真实客户端连着才行。
+
+### 为什么需要浏览器
+
+云电脑「保活」的真正机制是 Clink 长连接：
+
+```
+wss://deskmsgz.ctyun.cn:9011/clinkProxy/<desktopId>
+```
+
+从 `pc.ctyun.cn/js/main.bcc45f.js` 逆出的协议要点：
+`new WebSocket(uri, "binary")`、`CLINK_MSGC_HEARTBEAT = 7`、心跳 30 秒、
+握手需要 `cert` / `ca` / `key` 三项 **mTLS 客户端证书**。
+
+直接实现被三个硬限制挡住（都实测过）：
+
+1. `deskmsgz.ctyun.cn:9011` 的 TLS 握手对**非天翼客户端**直接断开
+   （`openssl s_client` 显示 `read 0 bytes`，服务端没回 ServerHello）
+2. 证书只能由 `desk.ctyun.cn:8810/api/desktop/client/connect` 下发，
+   该接口要天翼专属签名
+3. 前端 bundle 里的 `getCtAppSecret()` 已被抹成 `"***"`，
+   拿不到签名用的 secretKey
+
+所以换个思路：**让官方网页端自己去连**。
+
+### 怎么做的
+
+发布包内置一份 Chrome for Testing，启动无头浏览器打开 `connectURL`，
+官方前端 JS 自己完成证书获取、mTLS 握手、30 秒心跳。我们只负责：
+
+- 起浏览器（关掉后台定时器节流，否则 30 秒心跳会被降频到 1 分钟）
+- 用 CDP 打开桌面页
+- **注入 WebSocket 监控**，真实追踪 Clink 连接状态
+- 健康检查：连接断了 / token 老了就换新地址重开
+- 看门狗：浏览器崩了自动重启
+
+### 为什么健康检查要看 Clink 状态
+
+只看「页面还活着」是不够的：token 过期后官方前端会静默断开连接，
+页面却照常显示。那就是「面板显示正常、云电脑却关机」的翻版。
+
+所以健康检查的权威判据是 **Clink 连接是否处于 OPEN 状态**。
+面板上绿色「保活中」表示连接真的连着；黄色表示浏览器在跑但连接断了。
+
+### 平台支持
+
+| 平台 | 内置浏览器 | 说明 |
+|---|---|---|
+| linux-x64 / linux-arm64 | ✅ | |
+| darwin-x64 / darwin-arm64 | ✅ | |
+| win32-x64 | ✅ | |
+| win32-ia32 | ❌ | 官方无 Chrome for Testing |
+| win32-arm64 | ❌ | 官方无 Chrome for Testing |
+
+没有浏览器的平台自动退化为「关机后自动拉起」模式（v1.3.0 的修复），
+不影响其它功能。
+
+### 关掉深度保活
+
+```bash
+node src/server/main.js --no-deep
+```
+
+或在面板上点「停止」。
+
+### 已知限制
+
+**这份代码是在 proot 环境里开发的，那环境跑不了真 Chrome**
+（seccomp/ptrace 限制导致多进程启动直接 `SIGTRAP`）。
+所以浏览器相关的逻辑用电端到端测试验证：`npm run test:e2e` 用
+「假浏览器 + 假 CDP 服务」真跑一遍状态机（16 项检查全通过），
+但「真 Chrome 打开真云电脑」这一步只在 CI 的 ubuntu runner 与
+用户实机上能验证。
+
 ## 内网穿透（Cloudflare 隧道）
 
 发布包里带一份 `runtime/cloudflared`，所以**不需要单独安装**。面板上有

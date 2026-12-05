@@ -255,23 +255,70 @@ export function launchChrome({ executable, userDataDir, onLog = () => {} }) {
   });
 }
 
-/** 关掉浏览器并清理 profile 目录。 */
+/**
+ * 关掉浏览器并清理 profile 目录。
+ *
+ * ## 为什么不能只发 SIGTERM
+ *
+ * Chrome 正常情况下收 SIGTERM 会退，但卡在 GPU 进程、崩溃恢复、
+ * 或者被某个页面脚本拖住时可能完全不响应。只发一次信号的话：
+ *
+ *   - 进程变成孤儿一直占着 200~400 MB 内存
+ *   - profile 目录删不掉（文件被占用）
+ *   - 下次启动新的浏览器，内存翻倍
+ *
+ * 所以这里发 SIGTERM 后等一会儿，还活着就 SIGKILL。
+ * 端到端测试里就因为假浏览器不响应 SIGTERM 把测试卡死了 —— 真实环境
+ * 同样会发生。
+ */
 export function stopChrome(proc, userDataDir) {
+  if (!proc) {
+    if (userDataDir) cleanupSoon(userDataDir);
+    return;
+  }
+
+  const alive = () => {
+    try {
+      // kill(0) 只检测存活，不发信号。
+      process.kill(proc.pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   try {
-    proc?.kill('SIGTERM');
+    proc.kill('SIGTERM');
   } catch {
     // 已经退了。
   }
-  if (userDataDir) {
-    // 给 Chrome 一点时间写盘再删，否则可能删到一半。
-    setTimeout(() => {
-      try {
-        rmSync(userDataDir, { recursive: true, force: true });
-      } catch {
-        // Windows 上文件可能还被占用，留给系统清理。
-      }
-    }, 1500).unref?.();
-  }
+
+  // 3 秒还不走就强杀。不无限等 —— 停下流程不能卡住。
+  const timer = setTimeout(() => {
+    if (!alive()) return;
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // 已经退了。
+    }
+  }, 3000);
+  timer.unref?.();
+
+  proc.once('exit', () => {
+    clearTimeout(timer);
+    if (userDataDir) cleanupSoon(userDataDir);
+  });
+}
+
+/** 稍后清 profile 目录（给 Chrome 一点时间落盘）。 */
+function cleanupSoon(dir) {
+  setTimeout(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Windows 上文件可能还被占用，留给系统清理。
+    }
+  }, 1500).unref?.();
 }
 
 /** 判断一个路径看起来像不像浏览器可执行文件（用于诊断）。 */

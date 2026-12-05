@@ -32,6 +32,7 @@
 
 import { CdpConnection, newTab } from './cdp.js';
 import { launchChrome, locateChrome, missingChromeHint, stopChrome } from './launcher.js';
+import { CLINK_STATE_EXPRESSION, wsMonitorSource } from './wsmonitor.js';
 
 /** 会话状态。 */
 export const DEEP_IDLE = 'idle';
@@ -73,6 +74,20 @@ export class DeepKeepalive {
     this.healthTimer = null;
     this.urlAt = 0;
     this.browserSource = '';
+    /** Clink 长连接是否 OPEN（健康检查的权威信号）。 */
+    this.clinkOpen = false;
+    /** 页面上观测到的 Clink 连接条数。 */
+    this.clinkCount = 0;
+    /** 连续健康检查失败次数（用于避免网络抖动导致频繁重开）。 */
+    this.healthFailures = 0;
+    /**
+     * 「用户希望它跑着吗」。
+     *
+     * 看门狗据此决定要不要重启：用户点了停止就是 false，
+     * 不能自己又拉起来 —— 否则用户永远停不掉。
+     * 崩溃/出错导致的退出不算用户意图，这个标志保持 true。
+     */
+    this.wantRunning = false;
   }
 
   /** 对外快照。 */
@@ -89,6 +104,10 @@ export class DeepKeepalive {
       lastHealthAt: this.lastHealthAt,
       lastHealthOk: this.lastHealthOk,
       browser: this.chrome ? this.browserSource : '',
+      /** Clink 长连接是否 OPEN —— 面板上「真的在保活」的判据。 */
+      clinkOpen: this.clinkOpen,
+      /** 页面上观测到的 Clink 连接条数。 */
+      clinkCount: this.clinkCount,
     };
   }
 
@@ -117,8 +136,11 @@ export class DeepKeepalive {
 
   /** 启动。 */
   async start() {
+    // 用户意图是「要它跑」。崩溃重启走的也是这条路，所以置 true 是对的。
+    this.wantRunning = true;
+
     if (this.state === DEEP_RUNNING || this.state === DEEP_STARTING) {
-      await this.stop();
+      await this.stop({ keepIntent: true });
     }
 
     const env = this.probe();
@@ -204,29 +226,47 @@ export class DeepKeepalive {
     this.instanceId = String(info.instanceId || '');
     this.urlAt = Date.now();
 
-    // CDP 端口来自浏览器启动日志
     const port = this.#cdpPort();
-    const tab = await newTab(port, url);
+
+    // 先建一个空白页并连上 CDP，注入监控脚本后再导航。
+    //
+    // 顺序很重要：如果先 newTab(url) 再注入，页面可能已经建好 Clink
+    // 连接，劫持就漏了 —— 那样健康检查永远看不到真实状态。
+    const tab = await newTab(port, 'about:blank');
     this.navigations += 1;
 
-    // 连上这个标签页，订阅崩溃事件
-    if (tab?.webSocketDebuggerUrl) {
-      try {
-        this.cdp?.close();
-        const conn = new CdpConnection(tab.webSocketDebuggerUrl);
-        await conn.connect();
-        this.cdp = conn;
-        conn.on('Inspector.targetCrashed', () => {
-          this.log('warn', '页面崩溃，准备重开');
-          this.#reopen().catch((err) => {
-            this.log('error', '重开页面失败', { error: err.message });
-          });
-        });
-      } catch (err) {
-        // 连不上调试端点不影响页面本身在跑，只记日志。
-        this.log('warn', '连接页面调试端点失败（不影响保活）', { error: err.message });
-      }
+    if (!tab?.webSocketDebuggerUrl) {
+      throw new Error('浏览器没有返回可用的调试端点');
     }
+    // 记下标签页 id，重开时要先关掉它，避免标签页越积越多。
+    this.tabId = String(tab.id || '');
+
+    this.cdp?.close();
+    const conn = new CdpConnection(tab.webSocketDebuggerUrl);
+    await conn.connect();
+    this.cdp = conn;
+
+    // 页面崩溃要能感知并重开。
+    conn.on('Inspector.targetCrashed', () => {
+      this.log('warn', '页面崩溃，准备重开');
+      this.#reopen().catch((err) => {
+        this.log('error', '重开页面失败', { error: err.message });
+      });
+    });
+
+    // 注入 WebSocket 监控：必须在页面任何 JS 之前执行。
+    try {
+      await conn.call('Page.enable', {});
+      await conn.call('Page.addScriptToEvaluateOnNewDocument', {
+        source: wsMonitorSource(),
+      });
+    } catch (err) {
+      // 注入失败不阻断保活本身，只是健康检查退化成「只看页面存活」。
+      this.log('warn', '注入连接监控失败（健康检查将退化）', { error: err.message });
+    }
+
+    // 现在导航到真正的桌面页。
+    await conn.call('Page.navigate', { url });
 
     this.log('info', '已在浏览器中打开云电脑桌面', {
       instance: this.instanceId,
@@ -246,8 +286,12 @@ export class DeepKeepalive {
   async #reopen() {
     if (this.state !== DEEP_RUNNING) return;
     try {
+      // 关掉旧标签页再开新的。不关的话每次重开都多一个标签页，
+      // 每个标签页都跑着官方前端（含各自的 Clink 连接），
+      // 几小时下来内存会被吃光。
+      await this.#closeTab();
       await this.#openDesktop();
-      this.lastHealthOk = true;
+      this.healthFailures = 0;
     } catch (err) {
       this.state = DEEP_ERROR;
       this.error = `重新打开桌面失败：${err.message}`;
@@ -256,38 +300,102 @@ export class DeepKeepalive {
     }
   }
 
-  /** 健康检查。 */
+  /** 关掉当前标签页（如果有）。 */
+  async #closeTab() {
+    if (!this.tabId) return;
+    try {
+      await fetch(`http://127.0.0.1:${this.#cdpPort()}/json/close/${this.tabId}`, {
+        method: 'GET',
+      });
+    } catch {
+      // 关不掉也无所谓，Chrome 退出时会一起清。
+    }
+    this.cdp?.close();
+    this.cdp = null;
+    this.tabId = '';
+  }
+
+  /**
+   * 健康检查。
+   *
+   * ## 判定顺序（从强到弱）
+   *
+   * 1. **Clink 连接是否 OPEN** —— 最可靠的信号。连着就说明云电脑
+   *    确实收到了客户端在线，不会关机。
+   * 2. **页面是否还活着** —— 连接监控没注入成功时的退化判断。
+   * 3. **token 是否该换** —— 兜底，防止 token 过期后连接被服务端断开。
+   *
+   * 只有第 1 条为真才算健康。第 2 条为真但第 1 条为假，说明
+   * 「页面在、连接断了」—— 这正是保活静默失效的典型形态，必须重开。
+   */
   async #healthCheck() {
     if (this.state !== DEEP_RUNNING) return;
 
-    // 1) 页面还在吗
-    let alive = false;
+    this.lastHealthAt = new Date().toISOString();
+
+    // 1) 读 Clink 连接状态
+    let clink = { injected: false, open: false, count: 0 };
+    let pageAlive = false;
     try {
       if (this.cdp && !this.cdp.closed) {
-        await this.cdp.call('Runtime.evaluate', { expression: '1+1' }, 8000);
-        alive = true;
+        const result = await this.cdp.call(
+          'Runtime.evaluate',
+          { expression: CLINK_STATE_EXPRESSION, returnByValue: true },
+          8000,
+        );
+        pageAlive = true;
+        const raw = result?.result?.value;
+        if (typeof raw === 'string') {
+          try {
+            clink = JSON.parse(raw);
+          } catch {
+            // 解析失败按「没注入」处理。
+          }
+        }
       }
     } catch {
-      alive = false;
+      pageAlive = false;
     }
 
-    // 2) token 该不该换
+    this.clinkOpen = Boolean(clink.open);
+    this.clinkCount = Number(clink.count || 0);
+    this.lastHealthOk = pageAlive && (clink.injected ? this.clinkOpen : true);
+
+    // 2) 判断要不要重开
     const age = Date.now() - this.urlAt;
-    const needRefresh = age > TOKEN_REFRESH_MS;
+    const tokenExpired = age > TOKEN_REFRESH_MS;
 
-    this.lastHealthAt = new Date().toISOString();
-    this.lastHealthOk = alive;
+    let reason = '';
+    if (!pageAlive) reason = '页面已失效';
+    else if (clink.injected && !clink.open) reason = 'Clink 连接已断开';
+    else if (tokenExpired) reason = '连接地址到期';
 
-    if (!alive || needRefresh) {
-      this.log('info', alive ? '连接地址到期，换新地址' : '页面已失效，重新打开', {
+    if (reason) {
+      // 连续失败计数：偶发断开（网络抖动）不该立刻重开，
+      // 但连续两次都不行就必须动手，否则保活会一直失效。
+      this.healthFailures = (this.healthFailures || 0) + 1;
+      this.log('warn', `健康检查未通过：${reason}`, {
+        failures: this.healthFailures,
         ageMinutes: Math.round(age / 60000),
+        clinkCount: clink.count,
       });
-      try {
-        await this.#reopen();
-      } catch (err) {
-        this.log('warn', '健康检查重开失败', { error: err.message });
+
+      if (this.healthFailures >= 2 || !pageAlive) {
+        try {
+          await this.#reopen();
+          this.healthFailures = 0;
+        } catch (err) {
+          this.log('warn', '健康检查重开失败', { error: err.message });
+        }
       }
+    } else {
+      this.healthFailures = 0;
+      this.log('debug', '健康检查通过', {
+        clinkOpen: this.clinkOpen,
+        clinkCount: clink.count,
+      });
     }
+
     this.#emit();
   }
 
@@ -298,16 +406,38 @@ export class DeepKeepalive {
     }
   }
 
-  /** 停止。 */
-  async stop() {
+  /**
+   * 供测试直接触发一次健康检查。
+   *
+   * 私有方法 `#healthCheck` 外部调不到，而端到端验证需要在不等待
+   * 60 秒定时器的情况下逐步驱动状态机。这个方法不做别的事。
+   */
+  async _testHealthCheck() {
+    await this.#healthCheck();
+    return this.snapshot();
+  }
+
+  /**
+   * 停止。
+   *
+   * @param {object} [options]
+   * @param {boolean} [options.keepIntent] 保留「要它跑」的意图（内部重启时用）
+   */
+  async stop(options = {}) {
+    if (!options.keepIntent) {
+      // 用户主动停止：看门狗不能再把它拉起来。
+      this.wantRunning = false;
+    }
     this.#clearHealth();
-    this.cdp?.close();
-    this.cdp = null;
+    await this.#closeTab();
     if (this.chrome) {
       stopChrome(this.chrome, this.chromeProfile);
       this.chrome = null;
       this.chromeProfile = '';
     }
+    this.clinkOpen = false;
+    this.clinkCount = 0;
+    this.healthFailures = 0;
     if (this.state !== DEEP_ERROR) this.state = DEEP_IDLE;
     this.#emit();
     return this.snapshot();
@@ -315,9 +445,12 @@ export class DeepKeepalive {
 
   /** 进程退出时兜底清理。 */
   dispose() {
+    // 进程都要退了，不能再让看门狗拉起新浏览器。
+    this.wantRunning = false;
     this.#clearHealth();
     this.cdp?.close();
     this.cdp = null;
+    this.tabId = '';
     const proc = this.chrome;
     this.chrome = null;
     if (proc) {

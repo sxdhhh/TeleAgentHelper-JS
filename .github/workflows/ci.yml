@@ -79,6 +79,13 @@ jobs:
       - name: 单元测试
         run: npm test
 
+      # 深度保活的端到端验证：用假浏览器 + 假 CDP 服务跑通状态机。
+      # 只在 Linux 跑 —— 它靠 sh 脚本模拟浏览器，Windows runner 上没有。
+      - name: 深度保活端到端验证
+        if: runner.os == 'Linux'
+        shell: bash
+        run: npm run test:e2e
+
       - name: 存储层冒烟
         run: npm run smoke
 

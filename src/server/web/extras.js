@@ -182,12 +182,21 @@ function renderDeep() {
         </div>`;
       }
       const running = d.state === 'running';
-      const badge = running ? 'on' : d.state === 'error' ? 'bad' : '';
+      // 「真在保活」= 浏览器活着 **且** Clink 长连接是 OPEN。
+      // 只看 state==='running' 会重演「面板正常但云电脑关机」那个事故。
+      const reallyWorking = running && d.clinkOpen;
+      const badge = reallyWorking ? 'on' : running ? 'warn-badge' : d.state === 'error' ? 'bad' : '';
       const uptime = running ? `已运行 ${dur(d.uptimeSeconds)}` : '';
+      const linkText = running
+        ? d.clinkOpen
+          ? `连接正常${d.clinkCount ? `（${d.clinkCount} 条）` : ''}`
+          : '连接已断开，正在重连'
+        : '';
       return `<div class="deep-row">
         <span class="badge ${badge}">${DEEP_STATE_TEXT[d.state] || d.state}</span>
         <span class="dim-text">${deps.esc(item.label)}</span>
         <span class="dim-text">${uptime}</span>
+        <span class="dim-text">${linkText}</span>
         <span class="spacer"></span>
         <button data-x="deepStart" data-id="${deps.esc(item.id)}">启动</button>
         <button data-x="deepStop" data-id="${deps.esc(item.id)}" ${running ? '' : 'disabled'}>停止</button>
