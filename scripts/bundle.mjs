@@ -32,6 +32,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -68,6 +69,46 @@ const CLOUDFLARED_ASSETS = {
   'win32-ia32': { asset: 'cloudflared-windows-386.exe', kind: 'raw' },
   // win32-arm64 故意留空：上游没有对应二进制。
 };
+
+/**
+ * 每个目标对应的 Chrome for Testing 平台名。
+ *
+ * ## 为什么要内置浏览器
+ *
+ * 云电脑「不关机」靠 Clink WebSocket 长连接，那条连接要求 mTLS 客户端
+ * 证书，证书只能由天翼的接口下发，而那个接口要天翼专属签名 ——
+ * TeleAI 的会话拿不到。所以改为启动一个真实浏览器打开官方网页端，
+ * 让官方 JS 自己去连。详见 src/browser/launcher.js。
+ *
+ * ## 为什么按平台各带一份
+ *
+ * Chrome 每个平台约 190~200 MB，七份全带会让包大到没法发。
+ * 每个包只带自己那份，用户只下对应平台的包。
+ *
+ * ## win32-arm64 没有
+ *
+ * Chrome for Testing 官方不提供 Windows ARM64 版本（只有 win32/win64）。
+ * 该平台的包不含浏览器，深度保活会自动退化为「关机后自动拉起」。
+ */
+const CHROME_PLATFORMS = {
+  'linux-x64': 'linux64',
+  'linux-arm64': 'linux-arm64',
+  'darwin-x64': 'mac-x64',
+  'darwin-arm64': 'mac-arm64',
+  'win32-x64': 'win64',
+  // win32-ia32 与 win32-arm64：官方都没有对应版本。
+};
+
+/**
+ * zip 解压后的顶层目录名。
+ *
+ * 官方 zip 内部结构是 `chrome-<platform>/`，注意 linux64 是特例
+ * （目录叫 `chrome-linux64`，平台名却是 `linux64`）。
+ * 这个前缀搞错会让「找不到可执行文件」——踩过一次。
+ */
+function chromeInnerDir(platform) {
+  return platform.startsWith('mac-') ? platform.replace('mac-', 'chrome-mac-') : `chrome-${platform}`;
+}
 
 /** 各平台官方包的后缀与内部路径。 */
 const TARGETS = {
@@ -110,6 +151,7 @@ function parseArgs(argv) {
     out: join(ROOT, 'dist'),
     localNode: false,
     keepWork: false,
+    noChrome: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -119,12 +161,31 @@ function parseArgs(argv) {
     else if (a === '--out') out.out = resolve(argv[++i]);
     else if (a === '--local-node') out.localNode = true;
     else if (a === '--keep-work') out.keepWork = true;
+    else if (a === '--no-chrome') out.noChrome = true;
     else if (a === '--help' || a === '-h') {
       console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('*/')[0]);
       process.exit(0);
     }
   }
   return out;
+}
+
+/** 递归算目录大小（MB），用于打包日志。 */
+function dirSizeMb(dir) {
+  let total = 0;
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const full = join(d, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) total += statSync(full).size;
+    }
+  };
+  try {
+    walk(dir);
+  } catch {
+    // 目录不存在或没权限，返回已累计的。
+  }
+  return (total / 1024 / 1024).toFixed(0);
 }
 
 /** 下载到指定路径；已存在且大小一致就跳过。 */
@@ -344,6 +405,90 @@ if (!cfSpec) {
     log(`cloudflared ${CLOUDFLARED_VERSION}：${cfMb} MB（${cfSpec.asset}）`);
   } catch (err) {
     // 不阻断打包：用户仍然能用「自己装 cloudflared」的路径。
+    log(`下载失败（不阻断打包）：${err.message}`);
+  }
+}
+
+// 3.6) 内置浏览器（深度保活用）
+//
+// 这是「云电脑不关机」的实际执行者：官方网页端自己在浏览器里维持
+// Clink 长连接，我们只负责让浏览器活着。拿不到不阻断打包 ——
+// 没有浏览器的包仍然能跑，只是退化为「关机后自动拉起」模式。
+step('准备内置浏览器（深度保活）');
+const chromePlatform = CHROME_PLATFORMS[key];
+const chromeDir = join(runtimeDir, 'chrome');
+
+if (!chromePlatform) {
+  log(`跳过：${key} 没有官方 Chrome for Testing 版本`);
+} else if (opts.localNode) {
+  log('跳过：--local-node 模式下不下载浏览器');
+} else if (opts.noChrome) {
+  log('跳过：--no-chrome 指定不打包浏览器');
+} else {
+  try {
+    // 版本从官方索引现查，避免硬编码后过期。
+    const indexUrl =
+      'https://googlechromelabs.github.io/chrome-for-testing/' +
+      'last-known-good-versions-with-downloads.json';
+    const indexCache = join(ROOT, '.cache', 'chrome-versions.json');
+    download(indexUrl, indexCache);
+    const index = JSON.parse(readFileSync(indexCache, 'utf8'));
+    const stable = index.channels.Stable;
+    const entry = stable.downloads.chrome.find((e) => e.platform === chromePlatform);
+    if (!entry) throw new Error(`官方索引里找不到 ${chromePlatform}`);
+
+    log(`Chrome for Testing ${stable.version}（${chromePlatform}）`);
+    const zipCache = join(ROOT, '.cache', `chrome-${stable.version}-${chromePlatform}.zip`);
+    download(entry.url, zipCache);
+
+    // 解压到 runtime/chrome/，包里就是 chrome/<平台目录>/...
+    rmSync(chromeDir, { recursive: true, force: true });
+    mkdirSync(chromeDir, { recursive: true });
+    run('python3', [
+      '-c',
+      `
+import zipfile, os, sys, stat
+archive, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(archive) as z:
+    for info in z.infolist():
+        z.extract(info, dest)
+        # zipfile.extract 不保留可执行位。Chrome 的可执行文件必须补上，
+        # 否则解包后 ./chrome 会 Permission denied（实测踩过）。
+        mode = info.external_attr >> 16
+        if mode and (mode & stat.S_IXUSR):
+            path = os.path.join(dest, info.filename)
+            if os.path.isfile(path):
+                os.chmod(path, 0o755)
+print('ok')
+`,
+      zipCache,
+      chromeDir,
+    ]);
+
+    // 校验可执行文件确实在、且可执行。这是深度保活能否工作的前提，
+    // 所以不放过 —— 找不到就明确说出来，别让用户拿到一个跑不起来的包。
+    //
+    // zip 内层目录是 `chrome-<platform>/`（mac 是 `chrome-mac-*`），
+    // 不是直接用平台名，必须经过 chromeInnerDir 转换。
+    const inner = chromeInnerDir(chromePlatform);
+    const exe =
+      opts.platform === 'darwin'
+        ? join(chromeDir, inner, 'Google Chrome for Testing.app',
+            'Contents', 'MacOS', 'Google Chrome for Testing')
+        : opts.platform === 'win32'
+          ? join(chromeDir, inner, 'chrome.exe')
+          : join(chromeDir, inner, 'chrome');
+
+    if (!existsSync(exe)) {
+      throw new Error(`解压后找不到浏览器可执行文件：${exe}`);
+    }
+    if (opts.platform !== 'win32') chmodSync(exe, 0o755);
+
+    const exeMb = (statSync(exe).size / 1024 / 1024).toFixed(0);
+    log(`浏览器可执行文件：${exeMb} MB`);
+    log(`内置浏览器总大小：${dirSizeMb(chromeDir)} MB`);
+  } catch (err) {
+    // 不阻断：没有浏览器的包仍然可用（退化为关机后拉起）。
     log(`下载失败（不阻断打包）：${err.message}`);
   }
 }

@@ -76,6 +76,9 @@ test('隧道与更新接口在前端都有调用点', () => {
     '/api/tunnel/stop',  // 停止
     '/api/update/check', // 检查更新
     '/api/update/apply', // 一键更新
+    '/api/deep',         // 深度保活状态
+    '/api/deep/start',   // 启动深度保活
+    '/api/deep/stop',    // 停止深度保活
   ];
   for (const path of needed) {
     assert.ok(extras.includes(path), `前端没有调用 ${path}`);

@@ -57,6 +57,7 @@ const USAGE = `teleagent-server —— TeleAgent 云电脑助手服务
   --token <令牌>       可选，给脚本/自动化用的固定令牌（面板用密码登录）
   --concurrency <n>    同时保活的账号数上限（默认 4）
   --heartbeat <秒>     心跳间隔（默认 30）
+  --no-deep            关闭深度保活（不启动内置浏览器维持云电脑在线）
   --passphrase <口令>  可选，覆盖自动托管的凭据口令
                        （不给就自动生成并存到数据目录，无需手动填写）
   --data-dir <目录>    覆盖数据目录
@@ -108,6 +109,7 @@ export async function startServer(argv = process.argv.slice(2)) {
       passphrase: { type: 'string' },
       'data-dir': { type: 'string' },
       'no-autostart': { type: 'boolean', default: false },
+      'no-deep': { type: 'boolean', default: false },
       verbose: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -172,6 +174,10 @@ export async function startServer(argv = process.argv.slice(2)) {
     heartbeatInterval: values.heartbeat
       ? Number.parseInt(values.heartbeat, 10) * 1000
       : undefined,
+    // 深度保活默认开启：用内置浏览器维持云电脑的 Clink 长连接。
+    // 这是「云电脑不关机」的关键；找不到浏览器时会自动退化为
+    // 「关机后自动拉起」模式，不会让账号起不来。
+    deepKeepalive: !values['no-deep'],
   });
 
   const startedAt = new Date();

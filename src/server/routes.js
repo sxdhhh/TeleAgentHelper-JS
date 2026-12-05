@@ -639,6 +639,53 @@ export function createRouter({
       return true;
     }
 
+    // ── 深度保活（内置浏览器）──────────────────────────────────
+    //
+    // 与 /api/tunnel 分开：那个是「把面板暴露到公网」，这个才是
+    // 「让云电脑不关机」。前端用两个独立卡片展示，别混在一起。
+    if (path === '/api/deep' && method === 'GET') {
+      const accounts = pool.snapshot();
+      sendJson(res, 200, {
+        ok: true,
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          label: a.label || a.username,
+          deep: a.deep || null,
+        })),
+      });
+      return true;
+    }
+
+    if (path === '/api/deep/start' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const id = String(body.id || '');
+      const worker = pool.workers.get(id);
+      if (!worker?.deep) {
+        sendError(res, 400, '该账号没有深度保活实例（可能未登录或已关闭）');
+        return true;
+      }
+      try {
+        await worker.deep.start();
+        sendJson(res, 200, { ok: true, ...worker.deep.snapshot() });
+      } catch (err) {
+        sendError(res, 400, err.message, { deep: worker.deep.snapshot() });
+      }
+      return true;
+    }
+
+    if (path === '/api/deep/stop' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const id = String(body.id || '');
+      const worker = pool.workers.get(id);
+      if (!worker?.deep) {
+        sendError(res, 400, '该账号没有深度保活实例');
+        return true;
+      }
+      await worker.deep.stop();
+      sendJson(res, 200, { ok: true, ...worker.deep.snapshot() });
+      return true;
+    }
+
     return false;
   };
 }

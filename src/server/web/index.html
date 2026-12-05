@@ -167,6 +167,14 @@ main{padding:20px;max-width:1280px;margin:0 auto}
 .tunnel-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .tunnel-row .spacer{flex:1;min-width:0}
 
+.deep-row{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:8px 0;border-bottom:1px solid var(--line);
+}
+.deep-row:last-child{border-bottom:none}
+.deep-row .spacer{flex:1;min-width:0}
+.deep-row button{padding:4px 10px;font-size:12.5px}
+
 .badge.bad{color:var(--err);border-color:#4a2727;background:#241618}
 .badge.warn-badge{color:var(--warn);border-color:#4d3f1f;background:#241f14}
 
@@ -239,6 +247,11 @@ main{padding:20px;max-width:1280px;margin:0 auto}
 
   <!-- 运维区：内网穿透 + 一键更新 -->
   <div class="ops">
+    <section class="op-card" id="deepCard">
+      <h2>深度保活 <span class="dim-text">让云电脑不关机</span></h2>
+      <div id="deepPanel"><div class="empty-mini">正在读取状态…</div></div>
+    </section>
+
     <section class="op-card" id="tunnelCard">
       <h2>内网穿透 <span class="dim-text">Cloudflare 隧道</span></h2>
       <div id="tunnelPanel"><div class="empty-mini">正在读取隧道状态…</div></div>

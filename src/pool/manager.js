@@ -27,6 +27,7 @@ import {
 } from '../teleagent/errors.js';
 import { normalizeSession, sessionValid } from '../teleagent/session.js';
 import { sleep } from '../teleagent/keeper.js';
+import { DeepKeepalive } from '../browser/keepalive.js';
 
 import {
   findAccount,
@@ -97,12 +98,16 @@ export class PoolManager {
    * @param {number} [options.concurrency] 同时进行的账号数上限
    * @param {number} [options.heartbeatInterval]
    * @param {number} [options.signinInterval]
+   * @param {boolean} [options.deepKeepalive] 用内置浏览器做深度保活（默认开）
    */
   constructor(options = {}) {
     this.log = options.log || (() => {});
     this.passphrase = options.passphrase || process.env.TELEAGENT_PASSPHRASE || '';
     this.heartbeatInterval = options.heartbeatInterval;
     this.signinInterval = options.signinInterval;
+    // 深度保活开关：默认开。它需要内置浏览器，找不到时会在 startAccount
+    // 里退化成「关机后自动拉起」模式，不会让整个账号起不来。
+    this.deepKeepalive = options.deepKeepalive !== false;
     this.semaphore = new Semaphore(options.concurrency ?? 4);
 
     /** @type {Map<string, {runtime: object, state: AccountState, abort: AbortController}>} */
@@ -180,6 +185,8 @@ export class PoolManager {
   stopAll() {
     for (const [id, worker] of this.workers) {
       worker.abort.abort();
+      // 浏览器进程不跟着 abort 走，必须显式收掉。
+      worker.deep?.dispose();
       this.log('info', '账号已停止', { id });
     }
     this.workers.clear();
@@ -263,6 +270,43 @@ export class PoolManager {
     });
 
     const worker = { runtime: { client }, state, abort };
+
+    // 深度保活：用内置浏览器打开云电脑桌面，让官方 JS 维持 Clink 长连接。
+    //
+    // 这一层是「根本不关机」的关键。普通心跳（HTTP heartbeat）只续约会话，
+    // 不会让云电脑保持在线；只有真实客户端连着才行。详见 src/browser/。
+    //
+    // 失败不阻断账号本体：浏览器起不来时，退化成「关机后自动拉起」模式
+    // （那套逻辑在 keeper.js 里，已经实测有效）。
+    if (this.deepKeepalive) {
+      const deep = new DeepKeepalive({
+        acquireUrl: async () => {
+          const list = await client.instances(abort.signal);
+          const target = list.find((i) => i.id === state.instanceId) || list[0];
+          if (!target) throw new Error('没有云电脑实例');
+          const detail = await client.connectDetail(target.id, abort.signal);
+          return { connectURL: detail.connectURL, instanceId: target.id };
+        },
+        log: this.log,
+        onChange: (snap) => {
+          state.deep = snap;
+          if (snap.state === 'error' && snap.error) {
+            state.lastError = `深度保活：${snap.error}`;
+          }
+        },
+      });
+      worker.deep = deep;
+      state.deep = deep.snapshot();
+
+      deep.start().catch((err) => {
+        this.log('warn', '深度保活启动失败（退化为关机后拉起模式）', {
+          id,
+          error: err.message,
+        });
+        state.deep = deep.snapshot();
+      });
+    }
+
     this.workers.set(id, worker);
 
     // 后台跑，不 await —— startAll 不该被某个账号卡住。
@@ -281,6 +325,8 @@ export class PoolManager {
     const worker = this.workers.get(id);
     if (!worker) return false;
     worker.abort.abort();
+    // 深度保活的浏览器进程必须显式收掉，否则会一直挂着占内存。
+    worker.deep?.dispose();
     this.workers.delete(id);
     return true;
   }
@@ -481,6 +527,13 @@ export class PoolManager {
       lastRefreshError: '',
       /** 是否还能续期（false = 服务端说需要重登）。 */
       canRefresh: true,
+      /**
+       * 深度保活快照（用浏览器维持 Clink 长连接）。
+       *
+       * 普通心跳只续约会话，不会让云电脑保持在线；这一层才是「不关机」
+       * 的关键。state 为空表示还没启动过。
+       */
+      deep: null,
     };
   }
 

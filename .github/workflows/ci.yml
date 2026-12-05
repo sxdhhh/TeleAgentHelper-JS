@@ -117,6 +117,11 @@ jobs:
             echo "::group::打包 $1/$2"
             node scripts/bundle.mjs --platform "$1" --arch "$2" --node "${{ env.NODE_RUNTIME }}"
             echo "::endgroup::"
+            # 每个包带内置浏览器后约 240 MB，七份再加上解压中间产物会超过
+            # runner 的磁盘配额。打完一份就清掉解压残留（.work 目录），
+            # .cache 里的下载缓存保留，后续平台能复用。
+            rm -rf dist/.work
+            df -h / | tail -1
           done
 
       - name: 校验产物齐全
@@ -175,6 +180,30 @@ jobs:
             fi
           done
           echo "  SKIP win32-arm64（上游无该平台 cloudflared）"
+
+          echo
+          echo "=== 校验内置浏览器（深度保活）==="
+          # win32-ia32 / win32-arm64 没有官方 Chrome for Testing，跳过。
+          for t in linux-x64 linux-arm64 win32-x64 darwin-x64 darwin-arm64; do
+            tgz="dist/teleagent-helper-$V-$t.tar.gz"
+            zip="dist/teleagent-helper-$V-$t.zip"
+            if [ -f "$tgz" ]; then
+              if tar tzf "$tgz" | grep -qE 'runtime/chrome/.*/(chrome|Google Chrome for Testing)$'; then
+                echo "  OK  $t (内置浏览器)"
+              else
+                echo "::error file=$tgz::$t 缺少内置浏览器"
+                exit 1
+              fi
+            elif [ -f "$zip" ]; then
+              if python3 -c "import sys,zipfile; sys.exit(0 if any(n.endswith('chrome.exe') and '/runtime/chrome/' in n for n in zipfile.ZipFile(sys.argv[1]).namelist()) else 1)" "$zip"; then
+                echo "  OK  $t (内置浏览器)"
+              else
+                echo "::error file=$zip::$t 缺少内置浏览器"
+                exit 1
+              fi
+            fi
+          done
+          echo "  SKIP win32-ia32 / win32-arm64（上游无该平台 Chrome）"
 
       - uses: actions/upload-artifact@v4
         with:

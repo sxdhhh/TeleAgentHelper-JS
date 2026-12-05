@@ -16,6 +16,8 @@ const state = {
   tunnelBusy: false,
   update: null,
   updateBusy: false,
+  /** 深度保活：按账号列出的状态。 */
+  deep: [],
   /** 页面重连时的计时器（更新期间服务会退出重启）。 */
   reconnectTimer: null,
 };
@@ -144,11 +146,96 @@ function renderTunnel() {
       <button data-x="stopTunnel" ${running || starting ? '' : 'disabled'}>停止</button>
       <button data-x="startTokenTunnel">用固定域名（token）</button>
     </div>
-
-    ${t.logs && t.logs.length ? `<details class="tunnel-logs"><summary>隧道日志（${t.logs.length} 行）</summary><pre>${deps.esc(t.logs.slice(-40).join('\n'))}</pre></details>` : ''}
+${
+      t.logs && t.logs.length ? `<details class="tunnel-logs"><summary>隧道日志（${t.logs.length} 行）</summary><pre>${deps.esc(t.logs.slice(-40).join('\n'))}</pre></details>` : ''
+    }
   `;
 }
 
+// ── 深度保活（让云电脑不关机）──────────────────────────────────
+
+const DEEP_STATE_TEXT = {
+  idle: '未启动',
+  starting: '启动中…',
+  running: '保活中',
+  error: '出错',
+};
+
+/** 渲染深度保活卡片。 */
+function renderDeep() {
+  const box = $('#deepPanel');
+  if (!box) return;
+
+  const list = state.deep || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-mini">还没有账号。添加并登录后，这里会显示深度保活状态。</div>';
+    return;
+  }
+
+  box.innerHTML = list
+    .map((item) => {
+      const d = item.deep;
+      if (!d) {
+        return `<div class="deep-row">
+          <span class="badge">${deps.esc(item.label)}</span>
+          <span class="dim-text">深度保活未初始化</span>
+        </div>`;
+      }
+      const running = d.state === 'running';
+      const badge = running ? 'on' : d.state === 'error' ? 'bad' : '';
+      const uptime = running ? `已运行 ${dur(d.uptimeSeconds)}` : '';
+      return `<div class="deep-row">
+        <span class="badge ${badge}">${DEEP_STATE_TEXT[d.state] || d.state}</span>
+        <span class="dim-text">${deps.esc(item.label)}</span>
+        <span class="dim-text">${uptime}</span>
+        <span class="spacer"></span>
+        <button data-x="deepStart" data-id="${deps.esc(item.id)}">启动</button>
+        <button data-x="deepStop" data-id="${deps.esc(item.id)}" ${running ? '' : 'disabled'}>停止</button>
+      </div>
+      ${
+        d.error
+          ? `<pre class="hint-pre err-pre">${deps.esc(d.error)}</pre>`
+          : ''
+      }`;
+    })
+    .join('');
+
+  // 一行总体说明，避免用户误以为「保活中」等于面板可远程访问。
+  box.insertAdjacentHTML(
+    'beforeend',
+    '<div class="dim-text" style="margin-top:8px">' +
+      '深度保活用内置浏览器打开云电脑桌面，让官方客户端自己维持连接。' +
+      '这才是「云电脑不关机」的关键 —— 普通心跳只续约会话。</div>',
+  );
+}
+
+/** 拉深度保活状态。 */
+async function refreshDeep({ silent = false } = {}) {
+  try {
+    const data = await deps.api('/api/deep');
+    state.deep = data.accounts || [];
+    renderDeep();
+  } catch (err) {
+    if (!silent) deps.toast(err.message, 'err');
+  }
+}
+
+/** 启停单个账号的深度保活。 */
+async function toggleDeep(id, action) {
+  // 写死两个路径而不是 `/api/deep/${action}`：契约测试要能静态扫到
+  // 前端确实调用了 /api/deep/start 和 /api/deep/stop。
+  const path = action === 'start' ? '/api/deep/start' : '/api/deep/stop';
+  try {
+    await deps.api(path, {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
+    deps.toast(action === 'start' ? '深度保活已启动' : '深度保活已停止', 'ok');
+  } catch (err) {
+    deps.toast(err.message, 'err');
+  }
+  await refreshDeep({ silent: true });
+}
 /** 拉隧道状态。 */
 async function refreshTunnel({ silent = false } = {}) {
   try {
@@ -427,6 +514,8 @@ function bind() {
       case 'refreshTunnel': refreshTunnel(); break;
       case 'checkUpdate': checkUpdate(); break;
       case 'applyUpdate': applyUpdate(); break;
+      case 'deepStart': toggleDeep(button.dataset.id, 'start'); break;
+      case 'deepStop': toggleDeep(button.dataset.id, 'stop'); break;
       default: break;
     }
   });
@@ -443,4 +532,7 @@ export function initExtras(injected) {
   // 首屏就拉一次：隧道状态决定按钮能不能点，更新状态是用户最想看的。
   refreshTunnel({ silent: true });
   checkUpdate({ silent: true });
+  refreshDeep({ silent: true });
+  // 深度保活状态会随浏览器起停变化，定期刷一下。
+  setInterval(() => refreshDeep({ silent: true }), 30_000);
 }
