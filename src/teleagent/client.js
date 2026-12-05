@@ -432,6 +432,28 @@ export class TeleAgentClient {
     return result?.connectURL ?? '';
   }
 
+  /**
+   * 申请连接并返回完整结果（含 status / previewURL）。
+   *
+   * 与 `connect()` 的区别：那个只取 URL，这个保留服务端给的全部字段。
+   * 保活用它做「权威运行判定」——`status` 与 `connectURL` 一起看更稳，
+   * 也便于面板展示服务端眼中的真实状态。
+   */
+  async connectDetail(id, signal) {
+    const result = await this.request(
+      'POST',
+      '/teleagent-manager/v1/instance/connect',
+      { id },
+      signal,
+    );
+    return {
+      connectURL: result?.connectURL ?? '',
+      previewURL: result?.previewURL ?? '',
+      status: Number(result?.status ?? 0),
+      statusReason: Number(result?.statusReason ?? 0),
+    };
+  }
+
   // ── 积分接口 ─────────────────────────────────────────────────
 
   /** 积分福利社活动列表。 */
