@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    # 只在打 tag 时构建。
+    #
+    # 推 main 不跑 CI：日常提交不该每次都触发七个平台的打包
+    # （每个包 ~240 MB，一次全量要十几分钟 + 1.3 GB 流量）。
+    # 发布靠 tag，所以 tag 必须跑。
+    #
+    # 如果哪次想手动验证 main，用 workflow_dispatch 或开 PR。
     tags: ['v*']
   pull_request:
   workflow_dispatch:

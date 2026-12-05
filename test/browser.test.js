@@ -287,11 +287,24 @@ test('必须有看门狗把挂掉的保活拉回来', () => {
   // 浏览器崩溃/被杀之后，没有看门狗状态会永远停在 error，
   // 云电脑就再也没人保活 —— 这是「面板异常但没人发现」的根因。
   assert.ok(manager.includes('watchdog'), '应有看门狗定时器');
-  assert.match(manager, /deep\.wantRunning/, '看门狗应尊重用户意图');
+  // 具体动作交给 tick()，看门狗只负责叫醒 + 退避。
+  assert.match(manager, /deep\.tick\(\)/, '看门狗应调用 deep.tick() 而不是自己判断');
+  assert.ok(manager.includes('watchdogFails'), '连续失败应有退避计数');
   assert.ok(
     manager.includes("abort.signal.addEventListener('abort'"),
     '账号停止时必须清掉看门狗',
   );
+});
+
+test('tick 是唯一的重开/重启入口', () => {
+  const source = readFileSync(join(root, 'src/browser/keepalive.js'), 'utf8');
+  // 健康检查只负责「标记需要重开」，真正动手集中在 tick()。
+  // 分开的好处：健康检查不会被同步的重开操作堵住。
+  assert.ok(source.includes('needReopen'), '健康检查应只标记 needReopen');
+  assert.ok(source.includes('async tick()'), '应有统一的 tick 入口');
+  assert.match(source, /if \(!this\.wantRunning\) return 'none'/, 'tick 应尊重用户意图');
+  assert.match(source, /if \(!this\.chrome\)/, 'tick 应能识别浏览器进程消失');
+  assert.ok(source.includes('REOPEN_COOLDOWN_MS'), '重开应有冷却，避免高频循环');
 });
 
 test('用户点停止之后不能被自动拉起', () => {

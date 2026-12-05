@@ -293,35 +293,73 @@ async function main() {
   check('已打开标签页', browser.tabs.size === 1, `tabs=${browser.tabs.size}`);
 
   // 2) 健康检查（连接正常）
+  // 先跳过启动宽限期 —— 真实运行时这里是等 90 秒，测试不等。
+  k._testSkipGrace();
   await k._testHealthCheck();
   check('Clink 正常时判定为健康', k.lastHealthOk === true && k.clinkOpen === true,
     `open=${k.clinkOpen} ok=${k.lastHealthOk}`);
   check('健康时不重开', browser.tabs.size === 1, `tabs=${browser.tabs.size}`);
+  check('健康时 tick 不动手', (await k.tick()) === 'none');
 
   // 3) 连接断开 —— 第一次不应立刻重开（防抖动）
   clinkOpen = false;
   await k._testHealthCheck();
   check('识别出连接断开', k.clinkOpen === false);
+  check('首次断开不标记重开', k.needReopen === false, `needReopen=${k.needReopen}`);
   check('首次断开不立刻重开', browser.tabs.size === 1, `tabs=${browser.tabs.size}`);
 
-  // 4) 连续第二次断开 —— 必须重开
+  // 4) 连续第二次断开 —— 标记需要重开，但由 tick 执行
   await k._testHealthCheck();
-  check('连续两次断开触发重开', k.navigations === 2, `navigations=${k.navigations}`);
+  check('连续两次断开标记 needReopen', k.needReopen === true);
+
+  // 冷却期内 tick 不动手（防止高频重开）
+  check('冷却期内 tick 不重开', (await k.tick()) === 'none', `tabs=${browser.tabs.size}`);
+
+  // 跳过冷却后 tick 执行重开
+  k.urlAt = Date.now() - 5 * 60_000;
+  const act = await k.tick();
+  check('冷却结束后 tick 触发重开', act === 'reopen', `action=${act}`);
   check('重开后旧标签页被关闭', browser.tabs.size === 1, `tabs=${browser.tabs.size}`);
+  check('重开后 needReopen 已清', k.needReopen === false);
 
   // 5) 恢复
   clinkOpen = true;
+  k._testSkipGrace();
   await k._testHealthCheck();
   check('恢复后判定为健康', k.lastHealthOk === true);
 
-  // 6) 停止
+  // 6) 浏览器进程消失 → tick 应整体重启
+  const oldProc = k.chrome;
+  try { oldProc.kill('SIGKILL'); } catch { /* 已经没了 */ }
+  await new Promise((r) => setTimeout(r, 800));   // 等 exit 事件到达
+  check('进程消失后状态为 error', k.state === 'error', `state=${k.state}`);
+  const act2 = await k.tick();
+  check('tick 检测到浏览器消失并重启', act2 === 'restart', `action=${act2}`);
+  check('重启后浏览器进程已换新', k.chrome && k.chrome.pid !== oldProc.pid);
+  check('重启后状态恢复 running', k.state === 'running', `state=${k.state}`);
+
+  // 7) 停止
   await k.stop();
   check('stop 后状态为 idle', k.state === 'idle', `state=${k.state}`);
   check('stop 后不再有运行意图', k.wantRunning === false);
   check('stop 后浏览器进程已退出', !k.chrome);
 
-  // 7) 用户停止后看门狗不该重启
-  check('wantRunning=false 时看门狗会跳过', k.wantRunning === false);
+  // 8) 用户停止后看门狗不该重启
+  check('wantRunning=false 时 tick 不动作', (await k.tick()) === 'none');
+
+  // 9) 启动失败不能清掉运行意图（否则看门狗永久放弃）
+  process.env.TELEAGENT_CHROME = '/nonexistent/missing-chrome';
+  const k2 = new DeepKeepalive({
+    acquireUrl: async () => ({ connectURL: 'https://x/y?token=1', instanceId: 'i2' }),
+    log: () => {},
+  });
+  // 让 probe 认为内置也没有 —— 用一个会被 locateChrome 回退命中的场景，
+  // 这里直接验证代码层面的约定（失败保留意图）比模拟更可靠。
+  const src = (await import('node:fs')).readFileSync(
+    new URL('../src/browser/keepalive.js', import.meta.url), 'utf8');
+  check('start 失败路径用 keepIntent 保留意图',
+    src.includes("await this.stop({ keepIntent: true })"));
+  void k2;
 
   // 收尾：先断开所有 WS 连接，否则 http server 的 close 会一直等。
   await browser.close();

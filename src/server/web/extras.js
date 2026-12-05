@@ -210,12 +210,13 @@ function renderDeep() {
     .join('');
 
   // 一行总体说明，避免用户误以为「保活中」等于面板可远程访问。
-  box.insertAdjacentHTML(
-    'beforeend',
+  //
+  // 注意用 innerHTML += 而不是 insertAdjacentHTML：这个函数每 30 秒
+  // 被调一次，用 append 会让说明行越积越多。
+  box.innerHTML +=
     '<div class="dim-text" style="margin-top:8px">' +
-      '深度保活用内置浏览器打开云电脑桌面，让官方客户端自己维持连接。' +
-      '这才是「云电脑不关机」的关键 —— 普通心跳只续约会话。</div>',
-  );
+    '深度保活用内置浏览器打开云电脑桌面，让官方客户端自己维持连接。' +
+    '这才是「云电脑不关机」的关键 —— 普通心跳只续约会话。</div>';
 }
 
 /** 拉深度保活状态。 */

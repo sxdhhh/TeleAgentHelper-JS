@@ -303,26 +303,36 @@ export class PoolManager {
       // 没有这一层的话，浏览器进程一旦退出（内存不足、被杀、崩溃），
       // 状态会永远停在 error，云电脑就再也没人保活了 —— 这正是
       // 「面板显示异常、但其实早就关机」的成因。
+      //
+      // 具体「该重开页面还是该重启浏览器」交给 deep.tick() 判断：
+      // 它掌握健康检查的结果（needReopen）与进程状态，判断更准；
+      // 这里只负责按节奏叫醒它，并在连续失败时退避。
+      let watchdogTick = 0;
+      let watchdogFails = 0;
       const watchdog = setInterval(async () => {
         if (abort.signal.aborted) return;
-        const snap = deep.snapshot();
-        // 只有「应该活着却没活着」才重启。
-        const shouldRun = deep.wantRunning;
-        if (!shouldRun) return;
-        if (snap.state === 'running' && snap.clinkOpen) return;
-        if (snap.state === 'starting') return;
-        // running 但连接断了：交给它自己的健康检查连（连续两次失败才会重开）。
-        if (snap.state === 'running') return;
+        watchdogTick += 1;
 
-        this.log('warn', '深度保活状态异常，尝试重启', {
-          id,
-          state: snap.state,
-          error: snap.error,
-        });
+        // 连续失败要退避：60 秒 → 2 分钟 → 4 分钟 …最多 10 分钟。
+        // 否则浏览器一直起不来（比如机器没装依赖）时，会每 60 秒
+        // 重复下载/启动，把日志刷满、CPU 拉高。
+        const backoffTicks = Math.min(2 ** watchdogFails, 10);
+        if (watchdogTick % backoffTicks !== 0) return;
+
         try {
-          await deep.start();
+          const action = await deep.tick();
+          if (action === 'none') {
+            const snap = deep.snapshot();
+            // 真健康才重置退避；只是「不用动手」不算健康。
+            if (snap.state === 'running' && snap.clinkOpen) watchdogFails = 0;
+            else if (snap.state === 'error') watchdogFails += 1;
+          } else {
+            // 动手了（重开或重启），下一轮重新算。
+            watchdogFails = 0;
+          }
         } catch (err) {
-          this.log('warn', '深度保活重启失败，下轮再试', { id, error: err.message });
+          watchdogFails += 1;
+          this.log('warn', '深度保活看门狗执行失败', { id, error: err.message });
         }
       }, 60_000);
       watchdog.unref?.();

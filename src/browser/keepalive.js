@@ -46,6 +46,24 @@ const HEALTH_INTERVAL_MS = 60_000;
 /** token 提前多久换新（桌面 token 通常有效期不长）。 */
 const TOKEN_REFRESH_MS = 40 * 60_000;
 
+/**
+ * 打开页面后的宽限期。
+ *
+ * 这段时间内不做健康检查：页面还在加载，CDP 可能连不上、
+ * Clink 也还没建连。不设宽限的话，刚启动就会被自己判成失效，
+ * 然后重开 —— 重开后又立刻判失效，形成死循环。
+ */
+const GRACE_MS = 90_000;
+
+/**
+ * 两次重开之间至少间隔多久。
+ *
+ * 没有冷却的话可能出现「重开 → 立刻又判失效 → 再重开」的高频循环：
+ * 每次重开都要取一次 connect 接口、建一个标签页、加载整个前端，
+ * 循环起来既打服务端也吃内存。
+ */
+const REOPEN_COOLDOWN_MS = 3 * 60_000;
+
 export class DeepKeepalive {
   /**
    * @param {object} options
@@ -88,6 +106,21 @@ export class DeepKeepalive {
      * 崩溃/出错导致的退出不算用户意图，这个标志保持 true。
      */
     this.wantRunning = false;
+    /**
+     * 浏览器进程代际号。
+     *
+     * 每次启动自增。exit 回调里比对，用来忽略「上一个进程」的
+     * 退出事件 —— 重启时旧进程的退出是异步到达的，不区分会把
+     * 新会话误判成已崩溃。
+     */
+    this.generation = 0;
+    /**
+     * 健康检查判定需要重开时置位，由看门狗执行。
+     *
+     * 不在健康检查里同步重开：那要取新 URL、建标签页、加载页面，
+     * 可能十几秒，会把下一轮检查堵住。
+     */
+    this.needReopen = false;
   }
 
   /** 对外快照。 */
@@ -151,11 +184,16 @@ export class DeepKeepalive {
       throw new Error(env.hint);
     }
     this.browserSource = env.source;
-
     this.state = DEEP_STARTING;
     this.error = '';
     this.startedAt = new Date().toISOString();
     this.navigations = 0;
+    // 上一轮的连接状态必须清掉，否则面板会显示「连接正常」
+    // 但其实这一轮还没连上 —— 又是一个假绿。
+    this.clinkOpen = false;
+    this.clinkCount = 0;
+    this.healthFailures = 0;
+    this.lastHealthOk = false;
     this.#emit();
 
     this.log('info', '正在启动深度保活（内置浏览器）', { browser: env.path });
@@ -180,10 +218,19 @@ export class DeepKeepalive {
     this._port = launched.port;
 
     // 浏览器自己退出要能感知到，否则状态会一直停在 running。
+    //
+    // 必须绑定代际号：重启时旧进程的 exit 事件是异步到达的，
+    // 不区分的话它会把**新**会话的状态改成 error，看起来像
+    // 「刚启动就崩了」，实际是新浏览器活得好好的。
+    const generation = ++this.generation;
     this.chrome.once('exit', (code, signal) => {
+      if (generation !== this.generation) return;   // 旧进程，忽略
       if (this.state === DEEP_IDLE) return;
       this.state = DEEP_ERROR;
       this.error = `浏览器进程退出（${signal || `code ${code}`}）`;
+      this.chrome = null;
+      this.chromeProfile = '';
+      this.clinkOpen = false;
       this.#clearHealth();
       this.#emit();
       this.log('error', '浏览器进程退出', { code, signal });
@@ -196,7 +243,16 @@ export class DeepKeepalive {
       this.state = DEEP_ERROR;
       this.error = err.message;
       this.#emit();
-      await this.stop();
+      // 这里必须保留「要它跑」的意图。
+      //
+      // 用 stop() 会把它清成 false，于是看门狗再也不重试 ——
+      // 一次偶发失败（网络抖动、云电脑正在启动中）就会让保活
+      // 永久放弃。这不是我们想要的：失败应该重试，只有用户
+      // 主动点停止才该放弃。
+      await this.stop({ keepIntent: true });
+      this.state = DEEP_ERROR;
+      this.error = err.message;
+      this.#emit();
       throw err;
     }
 
@@ -331,6 +387,16 @@ export class DeepKeepalive {
   async #healthCheck() {
     if (this.state !== DEEP_RUNNING) return;
 
+    // 刚打开就检查会误判：页面还在加载，CDP 可能连不上或页面还没建连。
+    // 给一个宽限期，别自己把自己搅黄。
+    const sinceOpen = Date.now() - this.urlAt;
+    if (sinceOpen < GRACE_MS) {
+      this.log('debug', '健康检查跳过（启动宽限期内）', {
+        seconds: Math.round(sinceOpen / 1000),
+      });
+      return;
+    }
+
     this.lastHealthAt = new Date().toISOString();
 
     // 1) 读 Clink 连接状态
@@ -381,15 +447,16 @@ export class DeepKeepalive {
       });
 
       if (this.healthFailures >= 2 || !pageAlive) {
-        try {
-          await this.#reopen();
-          this.healthFailures = 0;
-        } catch (err) {
-          this.log('warn', '健康检查重开失败', { error: err.message });
-        }
+        // 重开放到下一轮，不要在这里同步等待。
+        //
+        // 重开要取新 URL + 建标签页 + 加载页面，可能要十几秒。
+        // 在这个定时器的回调里同步做，会把下一轮检查也堵住。
+        // 置一个标志由看门狗处理更稳。
+        this.needReopen = true;
       }
     } else {
       this.healthFailures = 0;
+      this.needReopen = false;
       this.log('debug', '健康检查通过', {
         clinkOpen: this.clinkOpen,
         clinkCount: clink.count,
@@ -415,6 +482,67 @@ export class DeepKeepalive {
   async _testHealthCheck() {
     await this.#healthCheck();
     return this.snapshot();
+  }
+
+  /**
+   * 让测试跳过启动宽限期（把 urlAt 往前挪）。
+   *
+   * 只是在测试里用：宽限期是真实需要的（防止刚启动就自我重开），
+   * 但测试不想等 90 秒。
+   */
+  _testSkipGrace() {
+    this.urlAt = Date.now() - GRACE_MS - 1000;
+  }
+
+  /**
+   * 看门狗每轮调用一次：决定要不要重开页面或重启浏览器。
+   *
+   * 把「什么时候该动手」集中在这里，而不是散落在健康检查里 ——
+   * 健康检查负责观测，这里负责执行。分开之后：
+   *   - 健康检查不会因为同步重开而阻塞下一轮
+   *   - 重开/重启只有一个入口，不会互相打架
+   *
+   * @returns {Promise<'none'|'reopen'|'restart'>} 这一轮做了什么
+   */
+  async tick() {
+    if (!this.wantRunning) return 'none';
+
+    // 启动中：别插一脚，等它自己走完。
+    if (this.state === DEEP_STARTING) return 'none';
+
+    // 浏览器进程没了（崩溃/被杀）：整个重启。
+    if (!this.chrome) {
+      this.log('warn', '浏览器已不在，重新启动');
+      try {
+        await this.start();
+        return 'restart';
+      } catch (err) {
+        // 重启失败不能让 tick 抛出去：它由定时器调用，
+        // 抛出去就是未处理的 rejection，会把进程带崩。
+        // 状态已由 start() 置成 error，看门狗下一轮会带退避再试。
+        this.log('warn', '自动重启浏览器失败，稍后重试', { error: err.message });
+        return 'none';
+      }
+    }
+
+    // 页面需要重开（连接断了 / token 到期 / 页面死了）。
+    if (this.needReopen) {
+      // 重开有冷却：避免「重开→立刻又判失效→再重开」的高频循环。
+      const sinceOpen = Date.now() - this.urlAt;
+      if (sinceOpen < REOPEN_COOLDOWN_MS) return 'none';
+      this.log('info', '健康检查要求重开页面');
+      try {
+        await this.#reopen();
+        this.needReopen = false;
+        this.healthFailures = 0;
+        return 'reopen';
+      } catch (err) {
+        this.log('warn', '重开页面失败，下轮再试', { error: err.message });
+        return 'none';
+      }
+    }
+
+    return 'none';
   }
 
   /**

@@ -51,6 +51,20 @@ CI 会为每个平台打一份包，里面含 `runtime/node`（官方二进制�
 > 只提供 386 和 amd64 两种 Windows 二进制，没有 ARM64。这个平台上要穿透
 > 需要自己装一份，面板会给出提示。
 
+### 发布流程
+
+CI **只在打 tag 时运行**（推 main 不触发）：
+
+```bash
+git tag -a v1.6.0 -m '说明'
+git push origin v1.6.0     # 触发 CI：测试 → 打包 7 平台 → 发 release
+git push origin main       # 不触发 CI
+```
+
+为什么推 main 不跑：每个平台包约 240 MB，七个平台要十几分钟并产出
+1.3 GB 流量。日常提交没必要每次全量构建，发布靠 tag 就够。
+需要临时验证 main 时用 `workflow_dispatch` 手动触发，或开 PR。
+
 ```bash
 tar xzf teleagent-helper-*-linux-x64.tar.gz
 cd teleagent-helper-*-linux-x64
